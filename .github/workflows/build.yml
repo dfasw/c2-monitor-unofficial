@@ -57,6 +57,7 @@ jobs:
             echo "::error::Missing repository secret C2_KEYSTORE_BASE64"
             exit 1
           fi
+          mkdir -p build
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > build/c2.keystore
           chmod 600 build/c2.keystore
           ls -l build/c2.keystore
