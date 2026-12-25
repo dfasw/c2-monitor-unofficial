@@ -139,6 +139,15 @@ $BT/apksigner sign --ks release.keystore --out C2Monitor.apk build/aligned.apk
 
 安装后首次打开需授予蓝牙/附近设备、定位权限并打开系统定位开关；Android 13+ 还需允许通知权限才能看到保活通知。
 
+### GitHub Actions 自动编译
+
+仓库已配置 [`.github/workflows/build.yml`](.github/workflows/build.yml)：
+
+- 推送到 `main`、提交 Pull Request 或手动触发时，自动使用 JDK 17 和 Android SDK 35 编译并签名 APK。
+- 构建产物上传到本次 Actions 运行的 **Artifacts**，文件名为 `C2Monitor-v1.46-<运行编号>.apk`。
+- 推送 `v*` 标签时会自动创建 GitHub Release 并附带 APK。
+- CI 使用每次临时生成的签名，适合测试安装；如需覆盖安装本地正式版，请使用自己的固定 keystore 重新签名。
+
 ## 使用提示
 
 1. 先点“USB 数据线连接”或“USB+蓝牙 混合”，确认读数正常再开始记录。
