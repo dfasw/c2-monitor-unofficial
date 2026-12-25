@@ -20,6 +20,7 @@ import android.view.View;
 import android.view.ViewParent;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.text.InputType;
 import android.widget.ArrayAdapter;
@@ -61,6 +62,11 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
     private static final int C_RED = Color.parseColor("#F87171");
 
     private float d;
+    private float uiScale = 1f;
+    private static final float REF_WIDTH_DP = 360f;
+    private static final float REF_HEIGHT_DP = 640f;
+    private static final float MIN_UI_SCALE = 0.78f;
+    private static final float MAX_UI_SCALE = 1.08f;
     private C2BleClient ble;
     private C2UsbClient usbClient;
     private String activeSource = "none"; // none / ble / usb / hybrid
@@ -169,10 +175,13 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        d = getResources().getDisplayMetrics().density;
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        d = dm.density;
+        float widthDp = dm.widthPixels / d;
+        float heightDp = dm.heightPixels / d;
+        uiScale = Math.max(MIN_UI_SCALE, Math.min(MAX_UI_SCALE,
+                Math.min(widthDp / REF_WIDTH_DP, heightDp / REF_HEIGHT_DP)));
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        getWindow().setStatusBarColor(C_BG);
-        getWindow().setNavigationBarColor(C_BG);
         ble = new C2BleClient(this, this);
         recorder = new C2Recorder(this);
         settings = new C2Settings(this);
@@ -244,6 +253,7 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         });
         installCrashLogger();
         buildUi();
+        setupEdgeToEdge();
         ensurePermissions();
         showLastCrashIfAny();
         if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(getIntent().getAction())) {
@@ -251,7 +261,71 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         }
     }
 
-    private int dp(float v) { return Math.round(v * d); }
+    private int dp(float v) { return Math.round(v * d * uiScale); }
+
+    private float sp(float v) { return v * uiScale; }
+
+    /**
+     * 全面屏 / Android 15 edge-to-edge 适配：
+     * 让背景延伸到状态栏和导航栏下方，再把内容区域安全地缩进到系统栏和刘海下方。
+     */
+    private void setupEdgeToEdge() {
+        Window window = getWindow();
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false);
+            android.view.WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                // 深色背景始终使用浅色状态栏图标
+                controller.setSystemBarsAppearance(0,
+                        android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+            }
+        } else {
+            window.getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        }
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(lp);
+        }
+        window.setStatusBarColor(Color.TRANSPARENT);
+        window.setNavigationBarColor(Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.setNavigationBarContrastEnforced(false);
+        }
+
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            int left, top, right, bottom;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets safe = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                left = safe.left;
+                top = safe.top;
+                right = safe.right;
+                bottom = safe.bottom;
+            } else {
+                left = insets.getSystemWindowInsetLeft();
+                top = insets.getSystemWindowInsetTop();
+                right = insets.getSystemWindowInsetRight();
+                bottom = insets.getSystemWindowInsetBottom();
+                if (Build.VERSION.SDK_INT >= 28) {
+                    android.view.DisplayCutout cutout = insets.getDisplayCutout();
+                    if (cutout != null) {
+                        left = Math.max(left, cutout.getSafeInsetLeft());
+                        top = Math.max(top, cutout.getSafeInsetTop());
+                        right = Math.max(right, cutout.getSafeInsetRight());
+                        bottom = Math.max(bottom, cutout.getSafeInsetBottom());
+                    }
+                }
+            }
+            v.setPadding(left, top, right, bottom);
+            return insets;
+        });
+        root.requestApplyInsets();
+    }
 
     private GradientDrawable round(int fill, float radiusDp) {
         GradientDrawable g = new GradientDrawable();
@@ -266,10 +340,10 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         return g;
     }
 
-    private TextView tv(String text, float sp, int color, boolean bold) {
+    private TextView tv(String text, float spValue, int color, boolean bold) {
         TextView t = new TextView(this);
         t.setText(text);
-        t.setTextSize(sp);
+        t.setTextSize(sp(spValue));
         t.setTextColor(color);
         if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
         t.setIncludeFontPadding(false);
@@ -279,10 +353,13 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
     private Button button(String text, int bg, int fg) {
         Button b = new Button(this);
         b.setText(text);
-        b.setTextSize(14);
+        b.setTextSize(sp(14));
         b.setTextColor(fg);
         b.setAllCaps(false);
         b.setBackground(round(bg, 10));
+        // 小屏按比例缩放后，取消系统按钮默认最小宽度，避免一行按钮被撑出屏幕。
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
         b.setPadding(dp(16), dp(9), dp(16), dp(9));
         b.setMinHeight(dp(42));
         b.setStateListAnimator(null);
@@ -374,7 +451,7 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
             public View getView(int position, View convertView, ViewGroup parent) {
                 TextView t = (TextView) super.getView(position, convertView, parent);
                 t.setTextColor(C_TEXT);
-                t.setTextSize(15);
+                t.setTextSize(sp(15));
                 t.setPadding(dp(14), dp(12), dp(14), dp(12));
                 return t;
             }
@@ -734,7 +811,7 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         ArrayAdapter<String> ad = new ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, rows) {
             @Override public View getView(int position, View convertView, ViewGroup parent) {
                 TextView t = (TextView) super.getView(position, convertView, parent);
-                t.setTextColor(C_TEXT); t.setTextSize(14);
+                t.setTextColor(C_TEXT); t.setTextSize(sp(14));
                 t.setPadding(dp(16), dp(12), dp(16), dp(12));
                 return t;
             }
@@ -1047,7 +1124,9 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         if (waveform == null || isFinishing()) return;
         ViewParent parent = waveform.getParent();
         if (parent instanceof android.view.ViewGroup) ((android.view.ViewGroup) parent).removeView(waveform);
-        waveform.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(420)));
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int waveH = Math.min(dp(420), Math.max(dp(180), Math.round(screenH * 0.56f)));
+        waveform.setLayoutParams(new LinearLayout.LayoutParams(-1, waveH));
         AlertDialog dlg = new AlertDialog.Builder(this)
                 .setTitle("实时波形（最近 20 秒滚动 · 10 点平均）")
                 .setView(waveform)
@@ -1949,7 +2028,7 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         RadioButton r = new RadioButton(this);
         r.setId(id);
         r.setText(text);
-        r.setTextSize(15);
+        r.setTextSize(sp(15));
         r.setTextColor(C_TEXT);
         r.setPadding(0, dp(4), 0, dp(4));
         return r;
@@ -2004,7 +2083,7 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         box.addView(makeSectionLabel("自动保存"));
         final CheckBox autoBox = new CheckBox(this);
         autoBox.setText("停止记录 / 断开连接时，自动按以上设置导出到 下载/C2Monitor");
-        autoBox.setTextSize(14);
+        autoBox.setTextSize(sp(14));
         autoBox.setTextColor(C_TEXT);
         autoBox.setChecked(auto[0]);
         autoBox.setPadding(0, dp(4), 0, dp(4));
@@ -2162,7 +2241,7 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
     private EditText alarmEdit(LinearLayout parent, String hint, float value, String unit) {
         EditText e = new EditText(this);
         e.setHint(hint);
-        e.setTextSize(14);
+        e.setTextSize(sp(14));
         e.setTextColor(C_TEXT);
         e.setHintTextColor(Color.parseColor("#6E819B"));
         e.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
@@ -2194,7 +2273,7 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         CheckBox autoBox = new CheckBox(this);
         autoBox.setText("触发后自动停止记录并保存");
         autoBox.setTextColor(C_TEXT);
-        autoBox.setTextSize(14);
+        autoBox.setTextSize(sp(14));
         autoBox.setChecked(settings.isAlarmAutoStop());
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
         lp.topMargin = dp(6);
