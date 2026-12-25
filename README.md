@@ -105,7 +105,7 @@ tools/parse_c2log.py     桌面端 C2LOG 解析/转 CSV 脚本
 ## 参考与借鉴
 
 - **Techtest TTS（Techtest Test Software）**：Techtest.org 开发的 USB 测试仪网页工具，其公开的 JavaScript 实现包含正点原子 C2 的 USB 通信、PD 档位读取和协议检测流程。本项目在 USB 控制流程和协议检测思路上有借鉴。
-  - 工具页面：https://techtest.org/tools/TTS.html
+  - 项目页面：https://techtest.org/tools/TTS.html
   - 说明文章：https://techtest.org/tts-meine-eigene-software-fuer-usb-tester-elektronische-lasten-und-netzteile-kostenlos-laeuft-im-browser/
   - 说明：TTS 目前没有官方 GitHub 仓库，其作者将该工具作为免费网页软件发布；本项目只参考公开的协议流程，未复制其程序代码。
 
@@ -144,9 +144,10 @@ $BT/apksigner sign --ks release.keystore --out C2Monitor.apk build/aligned.apk
 仓库已配置 [`.github/workflows/build.yml`](.github/workflows/build.yml)：
 
 - 推送到 `main`、提交 Pull Request 或手动触发时，自动使用 JDK 17 和 Android SDK 35 编译并签名 APK。
-- 构建产物上传到本次 Actions 运行的 **Artifacts**，文件名为 `C2Monitor-v1.46-<运行编号>.apk`。
-- 推送 `v*` 标签时会自动创建 GitHub Release 并附带 APK。
-- CI 使用每次临时生成的签名，适合测试安装；如需覆盖安装本地正式版，请使用自己的固定 keystore 重新签名。
+- 签名使用项目原有的固定 keystore（保存在仓库 Secrets 的 `C2_KEYSTORE_BASE64`、`C2_KEYSTORE_PASSWORD` 中，不随仓库公开），构建出的 APK 与之前版本签名一致，可直接覆盖安装。
+- 构建产物同时上传到 Actions 的 **Artifacts**，文件名为 `C2Monitor-v1.46-<运行编号>.apk`。
+- 每次 `main` 分支构建或手动触发的成功构建会自动发布预发布版本，标签为 `v1.46-build.<运行编号>`，APK 直接附在 Release 中。
+- 推送 `v*` 标签时会发布对应的正式版本并附带 APK。
 
 ## 使用提示
 
