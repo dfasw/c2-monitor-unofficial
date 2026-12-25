@@ -195,7 +195,7 @@ public final class C2UsbClient {
         }
         UsbDeviceConnection c = usbManager.openDevice(dev);
         if (c == null) {
-            postStatus("无法打开 USB 设备：可能被官方上位机/其他 App 占用", false);
+            postStatus("无法打开 USB 设备：可能被原版上位机/其他 App 占用", false);
             return;
         }
         if (!c.claimInterface(target, true)) {

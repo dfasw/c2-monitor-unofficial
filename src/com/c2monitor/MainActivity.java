@@ -106,7 +106,7 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
     private float maxCurrentSeen = 0f, maxPowerSeen = 0f;
     private final Map<String, String> protocolDetailTexts = new LinkedHashMap<>();
     private boolean alarmLatched = false;
-    // PD 固定档诱骗（C2 命令 05/0C；参考 Techtest TTS 从官方上位机 USB 抓包整理出的格式）
+    // PD 固定档诱骗（C2 命令 05/0C；参考 Techtest TTS 从原版上位机 USB 抓包整理出的格式）
     private final List<byte[]> pdChunks = new ArrayList<>();
     private C2Pd.Reply pdReply;
     private String pdLast05Hex = "";
@@ -393,7 +393,7 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
 
         TextView title = tv("C2 Monitor", 28, C_TEXT, true);
         scanPage.addView(title);
-        TextView sub = tv("正点原子 C2 Std 蓝牙实时上位机 · 列出全部 BLE 设备", 13, C_MUTED, false);
+        TextView sub = tv("C2 Std 蓝牙实时上位机 · 列出全部 BLE 设备", 13, C_MUTED, false);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
         lp.topMargin = dp(4);
         scanPage.addView(sub, lp);
@@ -549,7 +549,7 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         lp.topMargin = dp(10);
         content.addView(tvAlarm, lp);
 
-        // 仿官方 APP 主界面
+        // 仿 C2 App 主界面
         officialView = new C2OfficialView(this);
         lp = new LinearLayout.LayoutParams(-1, dp(292));
         lp.topMargin = dp(8);
@@ -571,7 +571,7 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         lp = new LinearLayout.LayoutParams(-1, -2);
         lp.topMargin = dp(8);
         content.addView(faceBtns, lp);
-        faceMainBtn = button("官方主界面", Color.parseColor("#173A2E"), C_GREEN);
+        faceMainBtn = button("表端主界面", Color.parseColor("#173A2E"), C_GREEN);
         faceMainBtn.setOnClickListener(v -> {
             setFaceMode(C2FaceView.MODE_MAIN);
             sendMeterBasePage();
@@ -1442,7 +1442,7 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         box.setBackground(round(C_CARD, 16));
         box.setPadding(dp(18), dp(16), dp(18), dp(14));
         box.addView(tv("表端工具（实验）", 18, C_TEXT, true));
-        TextView desc = tv("读取：0x01 设备信息、0x08+0x09 表内离线记录、0x20 Ping。写入：0x0A 清空记录（需二次确认）、0x03 切换表端采样率（7 档，会保存到 C2 配置）、点“官方主界面”按钮发 0x02 让表回到基础界面。不改语言或写 E-Marker。", 12, C_MUTED, false);
+        TextView desc = tv("读取：0x01 设备信息、0x08+0x09 表内离线记录、0x20 Ping。写入：0x0A 清空记录（需二次确认）、0x03 切换表端采样率（7 档，会保存到 C2 配置）、点“表端主界面”按钮发 0x02 让表回到基础界面。不改语言或写 E-Marker。", 12, C_MUTED, false);
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, -2);
         dlp.topMargin = dp(6);
         box.addView(desc, dlp);
@@ -1506,7 +1506,7 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         dialog.getButton(DialogInterface.BUTTON_NEGATIVE).setTextColor(C_MUTED);
     }
 
-    /** 点“官方主界面”按钮：发 USB 0x02，让 C2 表切回基础界面（页面编码 0）。 */
+    /** 点“表端主界面”按钮：发 USB 0x02，让 C2 表切回基础界面（页面编码 0）。 */
     private void sendMeterBasePage() {
         if (!hasUsbForPd()) {
             Toast.makeText(this, "回到 C2 基础界面需要 USB 连接：请用“USB 数据线连接”或“USB+蓝牙 混合”", Toast.LENGTH_LONG).show();

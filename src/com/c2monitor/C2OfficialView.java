@@ -12,7 +12,7 @@ import android.view.View;
 
 import java.util.Locale;
 
-/** 仿官方安卓 APP“C2 USB测试仪”主界面顶部数据区。 */
+/** 仿 C2 安卓 App“C2 USB测试仪”主界面顶部数据区。 */
 final class C2OfficialView extends View {
     private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint tp = new Paint(Paint.ANTI_ALIAS_FLAG);

@@ -24,7 +24,7 @@ import java.io.ByteArrayOutputStream;
 import java.util.ArrayDeque;
 import java.util.UUID;
 
-/** Minimal BLE client for ATK C2 Std: handshake AF FF FF 00 00 53, then 200ms cmd=4 polling. */
+/** Minimal BLE client for C2 Std: handshake AF FF FF 00 00 53, then 200ms cmd=4 polling. */
 public final class C2BleClient {
     public interface Listener {
         void onStatus(String text, boolean connected);

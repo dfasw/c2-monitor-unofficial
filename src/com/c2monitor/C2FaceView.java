@@ -17,7 +17,7 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 
-/** 仿正点原子 C2 真机屏幕：主界面（电压/电流/功率/协议/CC）与协议测试页。 */
+/** 仿 C2 真机屏幕：主界面（电压/电流/功率/协议/CC）与协议测试页。 */
 final class C2FaceView extends View {
     public static final int MODE_MAIN = 0;
     public static final int MODE_PROTO = 1;
