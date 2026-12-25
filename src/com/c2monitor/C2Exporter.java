@@ -40,6 +40,64 @@ public final class C2Exporter {
         return exportLegacy(context, raw, baseName, format, compression, fileName);
     }
 
+    /** 导出纯文本（USB 原始抓包、表内记录 CSV 等）到 下载/C2Monitor。 */
+    public static Result exportText(Context context, String fileName, String content) throws IOException {
+        return exportText(context, fileName, content, "text/plain");
+    }
+
+    public static Result exportText(Context context, String fileName, String content, String mime) throws IOException {
+        byte[] data = content.getBytes("UTF-8");
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentResolver cr = context.getContentResolver();
+            Uri uri = null;
+            try {
+                ContentValues cv = new ContentValues();
+                cv.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+                cv.put(MediaStore.Downloads.MIME_TYPE, mime == null ? "text/plain" : mime);
+                cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/C2Monitor");
+                cv.put(MediaStore.Downloads.IS_PENDING, 1);
+                uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (uri == null) throw new IOException("无法在“下载/C2Monitor”创建文件");
+                OutputStream os = cr.openOutputStream(uri);
+                if (os == null) throw new IOException("无法打开下载目录输出流");
+                os.write(data);
+                os.close();
+                String actualName = fileName;
+                Cursor c = cr.query(uri, new String[]{MediaStore.Downloads.DISPLAY_NAME}, null, null, null);
+                if (c != null) {
+                    try {
+                        if (c.moveToFirst()) {
+                            String s = c.getString(0);
+                            if (s != null && !s.isEmpty()) actualName = s;
+                        }
+                    } finally { c.close(); }
+                }
+                cv.clear();
+                cv.put(MediaStore.Downloads.IS_PENDING, 0);
+                cr.update(uri, cv, null, null);
+                return new Result("下载/C2Monitor/" + actualName, actualName, data.length);
+            } catch (Exception | LinkageError e) {
+                if (uri != null) { try { cr.delete(uri, null, null); } catch (Exception ignored) {} }
+                if (e instanceof IOException) throw (IOException) e;
+                throw new IOException(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+            }
+        }
+        File base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        if (base == null) base = context.getFilesDir();
+        File dir = new File(base, "C2Monitor");
+        if (!dir.exists() && !dir.mkdirs()) throw new IOException("无法创建下载目录");
+        File dst = new File(dir, fileName);
+        FileOutputStream fos = new FileOutputStream(dst);
+        try {
+            fos.write(data);
+            fos.close();
+        } catch (IOException e) {
+            try { fos.close(); } catch (Exception ignored) {}
+            throw e;
+        }
+        return new Result(dst.getAbsolutePath(), dst.getName(), data.length);
+    }
+
     private static Result exportMediaStore(Context context, File raw, String baseName, String format,
                                            String compression, String fileName) throws IOException {
         ContentResolver cr = context.getContentResolver();

@@ -111,4 +111,14 @@ final class C2UsbProtocol {
     static byte[] detectCommand() {
         return new byte[]{(byte) 0xEE, 0x06, 0x04, 0x01, 0x00, 0x00, 0x00, 0x07, (byte) 0xFF};
     }
+
+    /** Read-only device info / status snapshot (cmd 0x01); the official PC app also sends this at startup. */
+    static byte[] infoCommand() {
+        return new byte[]{(byte) 0xEE, 0x01, 0x02, 0x00, 0x00, 0x0F, (byte) 0xFF};
+    }
+
+    /** Read-only ping / ACK probe (cmd 0x20). */
+    static byte[] pingCommand() {
+        return C2Pd.frame(0x20, 0);
+    }
 }

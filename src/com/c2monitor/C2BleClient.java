@@ -31,6 +31,8 @@ public final class C2BleClient {
         void onDeviceFound(BluetoothDevice device, String name, int rssi);
         void onFrame(C2Frame frame);
         void onProtocolNote(String note);
+        /** BLE 注册应答中的型号码：0x41=Pro、0x42=Std、0x43=Lite。 */
+        void onBleModel(int modelCode);
         void onDisconnected();
     }
 
@@ -443,6 +445,14 @@ public final class C2BleClient {
                 }
                 pos += total;
                 if (b1 == 0xFF && b2 == 0xFF) {
+                    // 实际注册应答：DF FF FF 00 03 0A 03 42 D1
+                    // 型号码在 frame[7]；41=Pro、42=Std、43=Lite（固件字符串判断）
+                    if (len >= 3 && frame[7] >= 0x41 && frame[7] <= 0x43) {
+                        int model = frame[7] & 0xFF;
+                        String name = model == 0x41 ? "C2 Pro" : model == 0x42 ? "C2 Std" : "C2 Lite";
+                        note("识别到表端型号：" + name + String.format("（0x%02X）", model));
+                        main.post(() -> listener.onBleModel(model));
+                    }
                     if (awaitingRegister) {
                         awaitingRegister = false;
                         main.removeCallbacks(registerTimeout);

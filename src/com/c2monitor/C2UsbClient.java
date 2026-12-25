@@ -14,8 +14,10 @@ import android.hardware.usb.UsbManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 
 import java.util.HashMap;
+import java.util.Locale;
 
 /**
  * USB host mode for C2's "PC-USB In" port (VID 0x2E88, PID 0xC2C2, vendor class,
@@ -52,7 +54,7 @@ public final class C2UsbClient {
     public static final int VID = 0x2E88;
     public static final int PID = 0xC2C2;
     private static final String ACTION_PERM = "com.c2monitor.USB_PERMISSION";
-    private static final byte[] CMD_INFO = {(byte) 0xEE, 0x01, 0x02, 0x00, 0x00, 0x0F, (byte) 0xFF};
+    private static final byte[] CMD_INFO = C2UsbProtocol.infoCommand();
     private static final byte[] CMD_START = {(byte) 0xEE, 0x04, 0x02, 0x01, 0x00, 0x0B, (byte) 0xFF};
     private static final byte[] CMD_DETECT = C2UsbProtocol.detectCommand();
     private static final long DETECT_WINDOW_MS = 90000;
@@ -71,6 +73,14 @@ public final class C2UsbClient {
     private volatile long detectStartedAt = 0;
     private volatile long auxBusyUntil = 0;
     private Thread worker;
+
+    // USB 原始抓包（用于 E-Marker / 未知命令排查）
+    private volatile boolean captureOn = false;
+    private final Object capLock = new Object();
+    private final StringBuilder capBuf = new StringBuilder();
+    private volatile long capStartMs = 0;
+    private volatile long capSkipped = 0;
+    private volatile long capFrames = 0;
 
     private final float[] vBuf = new float[10];
     private final float[] cBuf = new float[10];
@@ -209,10 +219,60 @@ public final class C2UsbClient {
 
     private boolean send(UsbDeviceConnection c, UsbEndpoint out, byte[] frame) {
         try {
+            captureFrame("TX", frame, frame.length);
             int r = c.bulkTransfer(out, C2UsbProtocol.padCommand(frame), 64, 500);
             return r >= 0;
         } catch (Exception e) {
             return false;
+        }
+    }
+
+    /** 开始记录 USB 原始帧；0x04 实时测量流会被计数但不写入，避免文件过大。 */
+    public boolean startRawCapture() {
+        if (!isConnected()) return false;
+        synchronized (capLock) {
+            capBuf.setLength(0);
+            capBuf.append("# C2 USB raw capture\n");
+            capBuf.append("# relative_ms direction hex_bytes\n");
+        }
+        capSkipped = 0;
+        capFrames = 0;
+        capStartMs = SystemClock.elapsedRealtime();
+        captureOn = true;
+        return true;
+    }
+
+    public boolean isRawCapturing() { return captureOn; }
+
+    public String stopRawCapture() {
+        captureOn = false;
+        synchronized (capLock) {
+            if (capBuf.length() == 0) capBuf.append("# C2 USB raw capture\n");
+            capBuf.append("# captured_frames=").append(capFrames)
+                    .append(" skipped_0x04=").append(capSkipped).append("\n");
+            return capBuf.toString();
+        }
+    }
+
+    private static String capHex(byte[] d, int n) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n && i < 64; i++) sb.append(String.format(Locale.US, "%02X ", d[i] & 0xFF));
+        return sb.toString().trim();
+    }
+
+    private void captureFrame(String dir, byte[] d, int n) {
+        if (!captureOn || d == null || n < 2) return;
+        int cmd = d[1] & 0xFF;
+        int len = n > 2 ? (d[2] & 0xFF) : -1;
+        if (cmd == 0x04 && len == 0x39) {
+            capSkipped++;
+            return;
+        }
+        synchronized (capLock) {
+            if (capBuf.length() > 2_500_000) return;
+            capBuf.append(String.format(Locale.US, "%6d %s %s\n",
+                    SystemClock.elapsedRealtime() - capStartMs, dir, capHex(d, n)));
+            capFrames++;
         }
     }
 
@@ -241,6 +301,7 @@ public final class C2UsbClient {
                 if (n > 0) {
                     bad = 0;
                     gotData = true;
+                    captureFrame("RX", buf, n);
                     handlePacket(buf, n);
                 } else if (!running) {
                     break;
@@ -383,6 +444,7 @@ public final class C2UsbClient {
         running = false;
         detecting = false;
         auxBusyUntil = 0;
+        captureOn = false;
         closeQuietly();
         Thread t = worker;
         worker = null;

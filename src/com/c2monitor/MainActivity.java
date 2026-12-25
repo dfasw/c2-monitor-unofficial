@@ -97,7 +97,7 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
     private final List<String> deviceRows = new ArrayList<>();
     private final List<String> deviceAddrs = new ArrayList<>();
 
-    private TextView tvVolt, tvCurr, tvPower, tvAh, tvWh, tvTemp;
+    private TextView tvVolt, tvCurr, tvPower, tvAh, tvWh, tvTemp, tvModel;
     private TextView tvProtocol, tvPorts, tvDirection, tvElapsed, tvLog, tvRecord, tvAlarm;
     private Button alarmBtn, pdTrigBtn, faceMainBtn, faceProtoBtn;
     private C2FaceView faceView;
@@ -115,10 +115,15 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
     private int pdQuerySent = 0;
     private List<C2Pd.Pdo> pdAllPdos;
     private boolean pdShowDetailAfterScan = false;
+    private boolean pdThenProtocolDetect = false;
     private C2Pd.Gear pdActive;
     private boolean pdScanning = false;
     private int pdGen = 0;
     private float lastUsbVolt = 0f;
+    private float lastUsbCurr = 0f;
+    private float lastUsbDp = 0f, lastUsbDm = 0f, lastUsbC1 = 0f, lastUsbC2 = 0f;
+    private long lastUsbTickAt = 0;
+    private boolean usbTickScheduled = false;
     private WaveformView waveform;
     private C2Recorder recorder;
     private C2Settings settings;
@@ -241,6 +246,9 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
 
             @Override
             public void onDisconnected() {
+                abortSampleRateOnDisconnect();
+                if (usbRawCaptureActive) finishUsbRawCapture();
+                abortRecordOnDisconnect();
                 resetPdState();
                 if ("hybrid".equals(activeSource)) {
                     abortHybrid("USB 已断开，混合模式结束");
@@ -518,6 +526,12 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         lp.topMargin = dp(6);
         content.addView(monitorStatus, lp);
 
+        // 蓝牙注册后自动解析的表端型号，固定显示在状态文字下方
+        tvModel = tv("表端型号：等待蓝牙连接后识别", 13, C_CYAN, true);
+        lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(4);
+        content.addView(tvModel, lp);
+
         // 原来这些 TextView 供数据更新用，不直接显示；界面改成仿 C2 真机表盘。
         tvVolt = tv("", 20, C_BLUE, true);
         tvCurr = tv("", 20, C_ORANGE, true);
@@ -558,7 +572,10 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         lp.topMargin = dp(8);
         content.addView(faceBtns, lp);
         faceMainBtn = button("官方主界面", Color.parseColor("#173A2E"), C_GREEN);
-        faceMainBtn.setOnClickListener(v -> setFaceMode(C2FaceView.MODE_MAIN));
+        faceMainBtn.setOnClickListener(v -> {
+            setFaceMode(C2FaceView.MODE_MAIN);
+            sendMeterBasePage();
+        });
         faceBtns.addView(faceMainBtn, new LinearLayout.LayoutParams(0, -2, 1f));
         faceProtoBtn = button("协议测试页", Color.parseColor("#1A2A44"), C_MUTED);
         faceProtoBtn.setOnClickListener(v -> setFaceMode(C2FaceView.MODE_PROTO));
@@ -611,6 +628,12 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         lp.topMargin = dp(8);
         content.addView(pdTrigBtn, lp);
         updatePdBtn();
+
+        Button deviceToolBtn = button("表端工具（实验）", Color.parseColor("#1A2A44"), C_CYAN);
+        deviceToolBtn.setOnClickListener(v -> showDeviceToolDialog());
+        lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(8);
+        content.addView(deviceToolBtn, lp);
 
         tvRecord = tv("", 11, Color.parseColor("#7E93B0"), false);
 
@@ -1064,59 +1087,70 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         usbSumV = usbSumI = usbSumP = 0;
         usbAvgV = usbAvgI = usbAvgP = 0;
         lastUsbSampleAt = 0;
+        lastUsbTickAt = 0;
     }
+
+    /**
+     * 手机端固定 200 ms 刷新一次 USB 读数与波形，不跟表端采样率走。
+     * 这样表端切到 2 SPS 时界面仍每 200 ms 刷新（数值保持最近一次采样），
+     * 切到 1 KSPS 时也仍按 200 ms 窗口平均，不会刷得过快。
+     */
+    private final Runnable usbRefreshTick = new Runnable() {
+        @Override
+        public void run() {
+            usbTickScheduled = false;
+            if (!"usb".equals(activeSource) && !"hybrid".equals(activeSource)) return;
+            if (!hasUsbForPd()) return;
+            long now = System.currentTimeMillis();
+            long dtMs = lastUsbTickAt == 0 ? 200 : now - lastUsbTickAt;
+            if (dtMs < 50 || dtMs > 1000) dtMs = 200;
+            lastUsbTickAt = now;
+            if (usbBlockCount > 0) {
+                usbAvgV = (float) (usbSumV / usbBlockCount);
+                usbAvgI = (float) (usbSumI / usbBlockCount);
+                usbAvgP = (float) (usbSumP / usbBlockCount);
+                usbSumV = usbSumI = usbSumP = 0;
+                usbBlockCount = 0;
+            }
+            float iForTotal = debounceOn ? usbAvgI : lastUsbCurr;
+            float pForTotal = debounceOn ? usbAvgP : lastUsbVolt * lastUsbCurr;
+            totalAh += Math.abs((double) iForTotal) * (dtMs / 1000.0) / 3600.0;
+            totalWh += Math.abs((double) pForTotal) * (dtMs / 1000.0) / 3600.0;
+            waveform.addSample(now, usbAvgV, usbAvgI);
+            lastUiRefresh = now;
+            updateUsbReadouts(lastUsbVolt, lastUsbCurr, lastUsbDp, lastUsbDm, lastUsbC1, lastUsbC2, now);
+            ui.postDelayed(this, 200);
+            usbTickScheduled = true;
+        }
+    };
 
     private void updateDebounceButton() {
         if (debounceBtn != null) debounceBtn.setText("防抖平均：" + (debounceOn ? "开（10 点平均）" : "关（原始值）"));
     }
 
-    /** USB mode: one packet = one sample (~200 samples/s); accumulate with block average and real elapsed time. */
+    /**
+     * USB 实时测量回调：只收包、累计到当前 200 ms 窗口，界面刷新交给 usbRefreshTick。
+     * 这样界面刷新周期不随表端采样率变化。
+     */
     private void onUsbSample(float v, float i, float dp, float dm, float c1, float c2) {
         long now = System.currentTimeMillis();
         lastUsbVolt = v;
+        lastUsbCurr = i;
+        lastUsbDp = dp;
+        lastUsbDm = dm;
+        lastUsbC1 = c1;
+        lastUsbC2 = c2;
         if (firstFrameAt == 0) firstFrameAt = now;
         frameCount++;
-        // 重新采样：每 10 个样本为一组，算一组平均值。曲线永远只画这组平均值（防抖）。
-        if (usbBlockCount == 0) usbBlockStartAt = now;
         usbSumV += v;
         usbSumI += i;
         usbSumP += (double) v * i;
         usbBlockCount++;
-        if (!debounceOn) {
-            long dtMs = lastUsbSampleAt == 0 ? 5 : now - lastUsbSampleAt;
-            if (dtMs < 1 || dtMs > 100) dtMs = 5;
-            totalAh += Math.abs((double) i) * (dtMs / 1000.0) / 3600.0;
-            totalWh += Math.abs((double) v * i) * (dtMs / 1000.0) / 3600.0;
-        }
-        boolean blockDone = false;
-        if (usbBlockCount >= 10) {
-            blockDone = true;
-            long dtMs = lastUsbBlockStartAt == 0 ? 50 : usbBlockStartAt - lastUsbBlockStartAt;
-            if (dtMs < 10 || dtMs > 500) dtMs = 50;
-            lastUsbBlockStartAt = usbBlockStartAt;
-            usbAvgV = (float) (usbSumV / 10.0);
-            usbAvgI = (float) (usbSumI / 10.0);
-            usbAvgP = (float) (usbSumP / 10.0);
-            if (debounceOn) {
-                totalAh += Math.abs((double) usbAvgI) * (dtMs / 1000.0) / 3600.0;
-                totalWh += Math.abs((double) usbAvgP) * (dtMs / 1000.0) / 3600.0;
-            }
-            // 曲线用 10 点平均后的值，USB 下约 20 个点/秒（50ms 一个点），不再塞原始 200 点/秒的抖动。
-            waveform.addSample(now, usbAvgV, usbAvgI);
-            usbBlockCount = 0;
-            usbSumV = usbSumI = usbSumP = 0;
-        }
         lastUsbSampleAt = now;
-        // 防抖关闭时仍在每 10 个样本（约 50ms）才刷新一次界面，避免 16ms 原始值狂跳；
-        // 只是显示值改用当前原始值，不再做平均。
-        if (!debounceOn) {
-            if (blockDone) {
-                lastUiRefresh = now;
-                updateUsbReadouts(v, i, dp, dm, c1, c2, now);
-            }
-        } else if (lastUiRefresh == 0 || now - lastUiRefresh >= uiIntervalMs) {
-            lastUiRefresh = now;
-            updateUsbReadouts(v, i, dp, dm, c1, c2, now);
+        if (!usbTickScheduled) {
+            usbTickScheduled = true;
+            lastUsbTickAt = now;
+            ui.postDelayed(usbRefreshTick, 200);
         }
     }
 
@@ -1169,14 +1203,14 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         boolean hybrid = "hybrid".equals(activeSource);
         if (!hybrid) {
             tvTemp.setText("--");
-            tvProtocol.setText("USB 直连  ·  约 200 样本/秒  ·  单包实时更新");
+            tvProtocol.setText("USB 直连  ·  手机端每 200 ms 刷新  ·  单包实时更新");
             long sec = Math.max(0, (now - firstFrameAt) / 1000);
-            tvDirection.setText(String.format(Locale.US, "方向 --   ·   采样率约 200SPS   ·   时长 %02d:%02d",
+            tvDirection.setText(String.format(Locale.US, "方向 --   ·   手机端每 200 ms 刷新   ·   时长 %02d:%02d",
                     sec / 60, sec % 60));
-            tvElapsed.setText("已接收 " + frameCount + " 个样本（USB 约 200 样本/秒） · 界面刷新 " + freqLabel());
+            tvElapsed.setText("已接收 " + frameCount + " 个数据包（手机端每 200 ms 刷新） · " + freqLabel());
         } else {
             // Protocol/temperature/direction are owned by the BLE callback in hybrid mode.
-            tvElapsed.setText("已接收 " + frameCount + " 个样本（USB 约 200 样本/秒 + BLE 5 帧/秒） · 界面刷新 " + freqLabel());
+            tvElapsed.setText("已接收 " + frameCount + " 个数据包（USB 每 200 ms 刷新 + BLE 5 帧/秒） · " + freqLabel());
         }
         tvPorts.setText(String.format(Locale.US, "D+ %.3f V   D- %.3f V   CC1 %.3f V   CC2 %.3f V",
                 dp, dm, c1, c2));
@@ -1261,9 +1295,45 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         new AlertDialog.Builder(this)
                 .setTitle("USB 协议检测")
                 .setMessage("C2 会主动与充电头握手识别协议，约 1 分钟；过程中会试探/切换电压，可能中断当前充电。\n\n实时协议栏只是快速监控，SCP/QC3.0 等容易混；这个检测才是逐项识别。确认开始？")
-                .setPositiveButton("开始检测", (d, w) -> beginProtocolDetect())
+                .setPositiveButton("开始检测", (d, w) -> beginPdThenProtocolDetect())
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    /** 点“USB 协议检测”后：立即弹出检测窗口，窗口内先读 PD 详细档位，再自动接着检测全部协议。 */
+    private void beginPdThenProtocolDetect() {
+        if (!hasUsbForPd()) {
+            Toast.makeText(this, "协议检测需要 USB 连接：请用“USB 数据线连接”或“USB+蓝牙 混合”", Toast.LENGTH_LONG).show();
+            return;
+        }
+        detectLines.setLength(0);
+        try { if (faceView != null) faceView.resetDetected(); } catch (Throwable ignored) {}
+        protocolDetailTexts.clear();
+        detectDone = false;
+        detectRawCount = 0;
+        detectSeen.clear();
+        ui.removeCallbacks(detectIdle);
+        detectLines.append("先读取 PD 详细档位（约 10 秒）…\n");
+        showDetectDialog("USB 协议检测中");
+        pdThenProtocolDetect = true;
+        beginPdScan(false);
+        if (!pdScanning) {
+            pdThenProtocolDetect = false;
+            beginProtocolDetect();
+        }
+    }
+
+    private void showDetectDialog(String title) {
+        detectMsg = tv(detectLines.toString(), 13, C_TEXT, false);
+        detectMsg.setPadding(dp(16), dp(12), dp(16), dp(12));
+        ScrollView sv = new ScrollView(this);
+        sv.addView(detectMsg);
+        detectDialog = new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(sv)
+                .setPositiveButton("关闭", null)
+                .create();
+        detectDialog.show();
     }
 
     private final Runnable detectIdle = () -> {
@@ -1276,27 +1346,27 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
     };
 
     private void beginProtocolDetect() {
-        detectLines.setLength(0);
-        try { if (faceView != null) faceView.resetDetected(); } catch (Throwable ignored) {}
-        protocolDetailTexts.clear();
-        detectLines.append("检测中，结果陆续返回（约 1 分钟）…\n");
-        if (!usbClient.startProtocolDetect()) {
-            Toast.makeText(this, "协议检测命令发送失败：USB 未连接或已断开", Toast.LENGTH_LONG).show();
-            return;
+        // 从“先读 PD 再测协议”流程过来时保留已有检测窗口和上方进度文字；
+        // 直接调用时新建窗口。
+        boolean reuse = detectDialog != null && detectDialog.isShowing() && detectMsg != null;
+        if (!reuse) {
+            detectLines.setLength(0);
+            try { if (faceView != null) faceView.resetDetected(); } catch (Throwable ignored) {}
+            protocolDetailTexts.clear();
+            detectLines.append("检测中，结果陆续返回（约 1 分钟）…\n");
+            showDetectDialog("协议检测中（约 1 分钟）");
+        } else {
+            detectLines.append("开始全部协议检测（约 1 分钟）…\n");
+            detectMsg.setText(detectLines.toString());
+            detectDialog.setTitle("协议检测中（约 1 分钟）");
         }
         detectDone = false;
         detectRawCount = 0;
         detectSeen.clear();
-        detectMsg = tv(detectLines.toString(), 13, C_TEXT, false);
-        detectMsg.setPadding(dp(16), dp(12), dp(16), dp(12));
-        ScrollView sv = new ScrollView(this);
-        sv.addView(detectMsg);
-        detectDialog = new AlertDialog.Builder(this)
-                .setTitle("协议检测中（约 1 分钟）")
-                .setView(sv)
-                .setPositiveButton("关闭", null)
-                .create();
-        detectDialog.show();
+        if (!usbClient.startProtocolDetect()) {
+            Toast.makeText(this, "协议检测命令发送失败：USB 未连接或已断开", Toast.LENGTH_LONG).show();
+            return;
+        }
         ui.removeCallbacks(detectIdle);
         ui.postDelayed(detectIdle, 60000);
     }
@@ -1339,10 +1409,868 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         ui.postDelayed(detectIdle, 20000);
     }
 
+    // ================= 表端只读工具（实验） =================
+    private static String toolHex(byte[] b, int n) {
+        StringBuilder sb = new StringBuilder();
+        int end = Math.min(n, 64);
+        for (int i = 0; i < end; i++) sb.append(String.format("%02X ", b[i] & 0xFF));
+        String hex = sb.toString().trim();
+        StringBuilder asc = new StringBuilder();
+        for (int i = 3; i < end; i++) {
+            int c = b[i] & 0xFF;
+            if (c >= 0x20 && c <= 0x7E) asc.append((char) c);
+        }
+        return hex + (asc.length() > 0 ? "\n  ASCII: " + asc : "");
+    }
+
+    private String toolResultText() {
+        if (toolLines.isEmpty()) return "等待表端回复…（只读，不会修改表端配置）";
+        StringBuilder sb = new StringBuilder();
+        sb.append("收到 ").append(toolLines.size()).append(" 个回复包：\n");
+        for (String line : toolLines) sb.append("RX: ").append(line).append("\n");
+        sb.append("\n说明：字段含义还在真机核对，当前只展示原始字节，便于继续拆分协议。");
+        return sb.toString();
+    }
+
+    private void showDeviceToolDialog() {
+        if (!hasUsbForPd()) {
+            Toast.makeText(this, "表端工具需要 USB 连接：请用“USB 数据线连接”或“USB+蓝牙 混合”", Toast.LENGTH_LONG).show();
+            return;
+        }
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(round(C_CARD, 16));
+        box.setPadding(dp(18), dp(16), dp(18), dp(14));
+        box.addView(tv("表端工具（实验）", 18, C_TEXT, true));
+        TextView desc = tv("读取：0x01 设备信息、0x08+0x09 表内离线记录、0x20 Ping。写入：0x0A 清空记录（需二次确认）、0x03 切换表端采样率（7 档，会保存到 C2 配置）、点“官方主界面”按钮发 0x02 让表回到基础界面。不改语言或写 E-Marker。", 12, C_MUTED, false);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, -2);
+        dlp.topMargin = dp(6);
+        box.addView(desc, dlp);
+
+        toolOutput = tv("点下面按钮开始读取。", 11, C_CYAN, false);
+        toolOutput.setTypeface(Typeface.MONOSPACE);
+        toolOutput.setTextIsSelectable(true);
+        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(-1, -2);
+        olp.topMargin = dp(10);
+        box.addView(toolOutput, olp);
+
+        Button info = button("读取设备信息（USB 0x01）", Color.parseColor("#173A2E"), C_GREEN);
+        info.setOnClickListener(v -> sendToolCommand(0x01));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
+        blp.topMargin = dp(12);
+        box.addView(info, blp);
+
+        Button ping = button("Ping 表端（USB 0x20）", Color.parseColor("#1A2A44"), C_CYAN);
+        ping.setOnClickListener(v -> sendToolCommand(0x20));
+        blp = new LinearLayout.LayoutParams(-1, -2);
+        blp.topMargin = dp(8);
+        box.addView(ping, blp);
+
+        Button sampleRateBtn = button("切换表端采样率（USB 0x03）", Color.parseColor("#1A2A44"), C_CYAN);
+        sampleRateBtn.setOnClickListener(v -> showSampleRateDialog());
+        blp = new LinearLayout.LayoutParams(-1, -2);
+        blp.topMargin = dp(8);
+        box.addView(sampleRateBtn, blp);
+
+        Button offlineBtn = button("读表内离线记录（USB 0x08 / 0x09）", Color.parseColor("#173A2E"), C_GREEN);
+        offlineBtn.setOnClickListener(v -> showOfflineRecordDialog());
+        blp = new LinearLayout.LayoutParams(-1, -2);
+        blp.topMargin = dp(8);
+        box.addView(offlineBtn, blp);
+
+        rawCaptureBtn = button(usbRawCaptureActive ? "停止抓包并保存" : "USB 原始抓包 30 秒（E-Marker 排查）", Color.parseColor("#2A1A2E"), C_ORANGE);
+        rawCaptureBtn.setOnClickListener(v -> toggleUsbRawCapture());
+        blp = new LinearLayout.LayoutParams(-1, -2);
+        blp.topMargin = dp(8);
+        box.addView(rawCaptureBtn, blp);
+
+        TextView capTip = tv("抓包只记录非 0x04 实时流的原始帧（TX/RX 都记），文件保存到 下载/C2Monitor。抓包期间请去 C2 表端进入 E-Marker Identify 页面。", 11, C_MUTED, false);
+        blp = new LinearLayout.LayoutParams(-1, -2);
+        blp.topMargin = dp(6);
+        box.addView(capTip, blp);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
+        AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setView(scroll)
+                .setNegativeButton("关闭", (d, w) -> {
+                    if (usbRawCaptureActive) finishUsbRawCapture();
+                    toolWaitCmd = -1;
+                    toolOutput = null;
+                    rawCaptureBtn = null;
+                })
+                .create();
+        Window w = dialog.getWindow();
+        if (w != null) w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        dialog.show();
+        dialog.getButton(DialogInterface.BUTTON_NEGATIVE).setTextColor(C_MUTED);
+    }
+
+    /** 点“官方主界面”按钮：发 USB 0x02，让 C2 表切回基础界面（页面编码 0）。 */
+    private void sendMeterBasePage() {
+        if (!hasUsbForPd()) {
+            Toast.makeText(this, "回到 C2 基础界面需要 USB 连接：请用“USB 数据线连接”或“USB+蓝牙 混合”", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (pdScanning) {
+            Toast.makeText(this, "PD 正在扫描档位，请等扫描结束", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (recordMetaWaiting || recordClearWaiting || recordAssembler != null) {
+            Toast.makeText(this, "正在处理表内离线记录，请稍等", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        // 0x02 数据：data0=页面编码（0=基础界面），data1=1 表示执行切换。
+        if (usbClient.sendCommand(C2Pd.frame(0x02, 0, 1))) {
+            Toast.makeText(this, "已发送 0x02：让 C2 回到基础界面", Toast.LENGTH_SHORT).show();
+        } else {
+            Toast.makeText(this, "0x02 发送失败（USB 可能已断开）", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void showSampleRateDialog() {
+        if (!hasUsbForPd()) {
+            Toast.makeText(this, "切换采样率需要 USB 连接：请用“USB 数据线连接”或“USB+蓝牙 混合”", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (recorder.isRecording()) {
+            Toast.makeText(this, "正在记录实时数据，请先停止记录再改表端采样率", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (pdScanning) {
+            Toast.makeText(this, "PD 正在扫描档位，请等扫描结束再改采样率", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (recordMetaWaiting || recordClearWaiting || recordAssembler != null) {
+            Toast.makeText(this, "正在处理表内离线记录，请等当前操作结束", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (usbRawCaptureActive) finishUsbRawCapture();
+        toolWaitCmd = -1;
+        cancelSampleRatePending();
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(round(C_CARD, 16));
+        box.setPadding(dp(18), dp(16), dp(18), dp(14));
+        box.addView(tv("表端采样率（USB 0x03）", 18, C_TEXT, true));
+        TextView desc = tv("共 7 档：2 SPS ~ 1 KSPS。点选后发 0x03 写入并应用表端采样率；表端会回一帧 USB 0x03（len=4）报告实际档位，App 用这帧确认。若 0.9 秒没收到，会自动补发 0x0B 再催一次。切换会重置表端采样状态，实时流可能短暂停顿。", 12, C_MUTED, false);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, -2);
+        dlp.topMargin = dp(6);
+        box.addView(desc, dlp);
+
+        sampleRateOutput = tv("点下面任一档位开始切换。\n收到表端 0x03 采样率回报帧后，这里会显示实际生效档位。", 12, C_CYAN, false);
+        sampleRateOutput.setTypeface(Typeface.MONOSPACE);
+        sampleRateOutput.setTextIsSelectable(true);
+        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(-1, -2);
+        olp.topMargin = dp(10);
+        box.addView(sampleRateOutput, olp);
+
+        for (int idx = 0; idx < C2SampleRate.SPS.length; idx++) {
+            final int index = idx;
+            Button b = button(C2SampleRate.detail(idx), Color.parseColor("#1A2A44"), C_CYAN);
+            b.setOnClickListener(v -> applySampleRate(index));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
+            blp.topMargin = idx == 0 ? dp(12) : dp(6);
+            box.addView(b, blp);
+        }
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
+        AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setView(scroll)
+                .setNegativeButton("关闭", null)
+                .setOnDismissListener(d -> sampleRateOutput = null)
+                .create();
+        Window w = dialog.getWindow();
+        if (w != null) w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        dialog.show();
+        dialog.getButton(DialogInterface.BUTTON_NEGATIVE).setTextColor(C_MUTED);
+    }
+
+    private void cancelSampleRatePending() {
+        if (sampleRateAckSend != null) ui.removeCallbacks(sampleRateAckSend);
+        if (sampleRateAckTimeout != null) ui.removeCallbacks(sampleRateAckTimeout);
+        sampleRateAckSend = null;
+        sampleRateAckTimeout = null;
+        sampleRateAckWaiting = false;
+        sampleRatePendingIndex = -1;
+    }
+
+    private void applySampleRate(int index) {
+        if (!C2SampleRate.isValid(index)) return;
+        if (!hasUsbForPd()) {
+            Toast.makeText(this, "USB 已断开", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (recorder.isRecording()) {
+            Toast.makeText(this, "正在记录实时数据，请先停止记录再改采样率", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (pdScanning) {
+            Toast.makeText(this, "PD 正在扫描档位，请等扫描结束", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (recordMetaWaiting || recordClearWaiting || recordAssembler != null) {
+            Toast.makeText(this, "正在处理表内离线记录，请稍等", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        byte[] cmd = C2SampleRate.setCommand(index);
+        if (cmd == null) return;
+        cancelSampleRatePending();
+        if (!usbClient.sendCommand(cmd)) {
+            if (sampleRateOutput != null) sampleRateOutput.setText("0x03 发送失败（USB 可能已断开）。");
+            return;
+        }
+        // 切换采样率会重置表端采样状态；期间实时流可能停顿，先让读线程别误判断线。
+        usbClient.setAuxBusy(6500);
+        sampleRatePendingIndex = index;
+        if (sampleRateOutput != null) {
+            sampleRateOutput.setText("已发送 0x03 → " + C2SampleRate.detail(index)
+                    + "\n等待表端 USB 0x03 采样率回报帧（最多约 3.5 秒）…");
+        }
+        // 0x03 会自动回一帧 0x03（len=4）；若没收到，0.9 秒后补发 0x0B 重载一次再等。
+        sampleRateAckSend = () -> {
+            if (sampleRatePendingIndex != index) return;
+            if (!hasUsbForPd()) {
+                if (sampleRateOutput != null) sampleRateOutput.setText("USB 已断开，采样率切换已中止。");
+                cancelSampleRatePending();
+                return;
+            }
+            if (usbClient.sendCommand(C2SampleRate.reloadCommand())) {
+                sampleRateAckWaiting = true;
+                if (sampleRateOutput != null) {
+                    sampleRateOutput.setText("尚未收到 0x03 采样率回报帧，已补发 0x0B 重载命令，继续等待…");
+                }
+            }
+        };
+        ui.postDelayed(sampleRateAckSend, 900);
+        sampleRateAckTimeout = () -> {
+            if (sampleRatePendingIndex != index) return;
+            int was = sampleRatePendingIndex;
+            cancelSampleRatePending();
+            if (sampleRateOutput != null) {
+                sampleRateOutput.setText("未收到表端 0x03 采样率回报帧（目标 " + C2SampleRate.detail(was)
+                        + "）。\n可能表端没接受该档位或 USB 通信中断；请回监测页看 C2 屏幕上的采样率是否已改变。");
+            }
+        };
+        ui.postDelayed(sampleRateAckTimeout, 3500);
+    }
+
+    /** 解析表端对采样率切换的回报帧：EE 03 04 <flag> <index> <sps_lo> <sps_hi> <chk> FF。 */
+    private boolean handleSampleRateReport(byte[] p, int n) {
+        if (sampleRatePendingIndex < 0) return false;
+        if (n < 9 || (p[0] & 0xFF) != 0xEE || (p[1] & 0xFF) != 0x03 || (p[2] & 0xFF) != 0x04) return false;
+        int sum = 0;
+        for (int i = 0; i <= 7; i++) sum += p[i] & 0xFF;
+        if ((sum & 0xFF) != 0 || (p[8] & 0xFF) != 0xFF) return false;
+        int applied = p[4] & 0xFF;
+        int target = sampleRatePendingIndex;
+        int rawValue = (p[5] & 0xFF) | ((p[6] & 0xFF) << 8);
+        cancelSampleRatePending();
+        if (sampleRateOutput != null) {
+            StringBuilder sb = new StringBuilder();
+            if (applied == target) {
+                sb.append("已生效：表端回报采样率 ").append(C2SampleRate.detail(applied)).append("。\n");
+            } else {
+                sb.append("表端回报档位不一致：目标 ").append(C2SampleRate.detail(target))
+                        .append("，表端实际回报 ").append(C2SampleRate.isValid(applied) ? C2SampleRate.detail(applied) : ("档位 " + applied)).append("。\n");
+                if (target < 3) {
+                    sb.append("表端若正处在高速采样/检测流程，低于 50 SPS 的档位会被强制成 50 SPS；可先切到 50 SPS 或更高再试。\n");
+                }
+            }
+            sb.append("表端帧原始字节：").append(C2OfflineRecord.hex(p, Math.min(n, 12))).append("\n");
+            sb.append("（表端附带数值字段=").append(rawValue).append("）");
+            sampleRateOutput.setText(sb.toString());
+        }
+        return true;
+    }
+
+    /** 收到 0x0B ACK（EE 0B 00 07 FF）时返回 true 并消费该包；它只说明重载命令被处理，不是最终确认。 */
+    private boolean handleSampleRateAck(byte[] p, int n) {
+        if (!sampleRateAckWaiting) return false;
+        if (n < 5 || (p[0] & 0xFF) != 0xEE || (p[1] & 0xFF) != 0x0B) return false;
+        if ((p[2] & 0xFF) != 0x00 || (p[3] & 0xFF) != 0x07 || (p[4] & 0xFF) != 0xFF) return false;
+        sampleRateAckWaiting = false;
+        if (sampleRatePendingIndex >= 0 && sampleRateOutput != null) {
+            sampleRateOutput.setText("表端已回应 0x0B ACK；继续等待 0x03 采样率回报帧确认实际档位…");
+        }
+        return true;
+    }
+
+    private void abortSampleRateOnDisconnect() {
+        cancelSampleRatePending();
+        if (sampleRateOutput != null) sampleRateOutput.setText("USB 已断开，采样率切换已中止。");
+    }
+
+    private void toggleUsbRawCapture() {
+        if (usbRawCaptureActive) {
+            finishUsbRawCapture();
+            return;
+        }
+        if (!hasUsbForPd()) {
+            Toast.makeText(this, "USB 已断开，无法抓包", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!usbClient.startRawCapture()) {
+            Toast.makeText(this, "启动抓包失败", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        usbRawCaptureActive = true;
+        toolWaitCmd = -1;
+        if (rawCaptureBtn != null) rawCaptureBtn.setText("停止抓包并保存");
+        if (toolOutput != null) {
+            toolOutput.setText("USB 原始抓包中（30 秒）…\n现在去 C2 表端进入 E-Marker Identify 页面，等表端显示结果。\n0x04 实时测量流会被跳过，TX/RX 原始帧都会记录。");
+        }
+        Toast.makeText(this, "开始抓包，30 秒后自动保存", Toast.LENGTH_SHORT).show();
+        rawCaptureTimeout = this::finishUsbRawCapture;
+        ui.postDelayed(rawCaptureTimeout, 30000);
+    }
+
+    private void finishUsbRawCapture() {
+        if (!usbRawCaptureActive) return;
+        usbRawCaptureActive = false;
+        if (rawCaptureTimeout != null) ui.removeCallbacks(rawCaptureTimeout);
+        rawCaptureTimeout = null;
+        String text = usbClient.stopRawCapture();
+        String name = "usb_raw_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".txt";
+        if (rawCaptureBtn != null) rawCaptureBtn.setText("USB 原始抓包 30 秒（E-Marker 排查）");
+        try {
+            C2Exporter.Result r = C2Exporter.exportText(this, name, text);
+            String msg = "抓包已保存：" + r.displayPath + "（" + r.bytes + " 字节）";
+            if (toolOutput != null) toolOutput.setText(msg + "\n把这个 txt 发给我，我来定位 E-Marker 返回命令。");
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+        } catch (Exception e) {
+            String msg = "抓包保存失败：" + e.getMessage();
+            if (toolOutput != null) toolOutput.setText(msg);
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void sendToolCommand(final int cmd) {
+        if (!hasUsbForPd()) {
+            Toast.makeText(this, "USB 已断开", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        toolLines.clear();
+        toolWaitCmd = cmd;
+        toolOutput.setText("已发送 0x" + String.format("%02X", cmd)
+                + (cmd == 0x20 ? "，等待 0x10 回复…" : "，等待回复…"));
+        boolean ok = usbClient.sendCommand(cmd == 0x20
+                ? C2UsbProtocol.pingCommand() : C2UsbProtocol.infoCommand());
+        usbClient.setAuxBusy(1500);
+        if (!ok) Toast.makeText(this, "命令发送失败", Toast.LENGTH_SHORT).show();
+        ui.postDelayed(() -> {
+            if (toolWaitCmd == cmd) toolWaitCmd = -1;
+            if (toolOutput != null) toolOutput.setText(toolResultText());
+        }, 800);
+    }
+
+    // ================= 表内离线记录（USB 0x08 / 0x09，只读） =================
+    private void clearRecordTimers() {
+        if (recordMetaIdle != null) ui.removeCallbacks(recordMetaIdle);
+        if (recordMetaFinish != null) ui.removeCallbacks(recordMetaFinish);
+        if (recordDataIdle != null) ui.removeCallbacks(recordDataIdle);
+        if (recordClearVerify != null) ui.removeCallbacks(recordClearVerify);
+        ui.removeCallbacks(recordRestart);
+        recordMetaIdle = null;
+        recordMetaFinish = null;
+        recordDataIdle = null;
+        recordClearVerify = null;
+    }
+
+    private void setRecordOutput(String text) {
+        if (recordOutput != null) recordOutput.setText(text);
+    }
+
+    private void stopRecordRead(boolean restartMeasurement) {
+        boolean busy = recordMetaWaiting || recordAssembler != null || recordClearWaiting;
+        recordMetaWaiting = false;
+        recordAssembler = null;
+        recordCurrentGroup = null;
+        recordMetaVerifyClear = false;
+        recordClearWaiting = false;
+        recordClearTarget = -1;
+        clearRecordTimers();
+        if (restartMeasurement && busy) {
+            ui.postDelayed(() -> {
+                if (hasUsbForPd() && recordAssembler == null && !recordMetaWaiting) usbClient.restartMeasurement();
+            }, 240);
+        }
+    }
+
+    private void abortRecordOnDisconnect() {
+        boolean busy = recordMetaWaiting || recordAssembler != null || recordClearWaiting;
+        recordMetaWaiting = false;
+        recordAssembler = null;
+        recordCurrentGroup = null;
+        recordMetaVerifyClear = false;
+        recordClearWaiting = false;
+        recordClearTarget = -1;
+        clearRecordTimers();
+        if (busy) setRecordOutput("USB 已断开，操作已中止。重新连接后再试。");
+    }
+
+    private void showOfflineRecordDialog() {
+        if (!hasUsbForPd()) {
+            Toast.makeText(this, "读表内记录需要 USB 连接：请用“USB 数据线连接”或“USB+蓝牙 混合”", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (recorder.isRecording()) {
+            Toast.makeText(this, "正在记录实时数据，请先停止记录再读表内离线记录", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (pdScanning) {
+            Toast.makeText(this, "PD 正在扫描档位，请等扫描结束再读表内记录", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (usbRawCaptureActive) finishUsbRawCapture();
+        toolWaitCmd = -1;
+        stopRecordRead(false);
+        recordGroups.clear();
+        recordLastGroup = null;
+        recordLastData = null;
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(round(C_CARD, 16));
+        box.setPadding(dp(18), dp(16), dp(18), dp(14));
+        box.addView(tv("表内离线记录（读取 / 清空）", 18, C_TEXT, true));
+        TextView desc = tv("0x08 先读记录组信息，再按点数发 0x09 分块上传。每点 4 字节：电压 mV + 电流 mA。清空记录用 0x0A，不可恢复，必须选择范围并二次确认；读取或清空时实时流会短暂暂停，结束后自动恢复。", 12, C_MUTED, false);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, -2);
+        dlp.topMargin = dp(6);
+        box.addView(desc, dlp);
+
+        recordOutput = tv("点下面“读记录组（0x08）”开始。", 11, C_CYAN, false);
+        recordOutput.setTypeface(Typeface.MONOSPACE);
+        recordOutput.setTextIsSelectable(true);
+        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(-1, -2);
+        olp.topMargin = dp(10);
+        box.addView(recordOutput, olp);
+
+        Button metaBtn = button("读记录组（USB 0x08）", Color.parseColor("#173A2E"), C_GREEN);
+        metaBtn.setOnClickListener(v -> requestRecordMeta());
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
+        blp.topMargin = dp(12);
+        box.addView(metaBtn, blp);
+
+        recordGroupBtns = new LinearLayout(this);
+        recordGroupBtns.setOrientation(LinearLayout.VERTICAL);
+        box.addView(recordGroupBtns, new LinearLayout.LayoutParams(-1, -2));
+
+        recordSaveBtn = button("保存第 1 组为 CSV（读完可用）", Color.parseColor("#1A2A44"), C_CYAN);
+        recordSaveBtn.setEnabled(false);
+        recordSaveBtn.setAlpha(0.45f);
+        recordSaveBtn.setOnClickListener(v -> saveLastRecordCsv());
+        blp = new LinearLayout.LayoutParams(-1, -2);
+        blp.topMargin = dp(8);
+        box.addView(recordSaveBtn, blp);
+
+        Button clearBtn = button("清空表内记录…", Color.parseColor("#3A1A1A"), C_RED);
+        clearBtn.setOnClickListener(v -> promptClearRecordTarget());
+        blp = new LinearLayout.LayoutParams(-1, -2);
+        blp.topMargin = dp(14);
+        box.addView(clearBtn, blp);
+
+        TextView clearTip = tv("清空只删 C2 表内的离线记录，不影响手机里已保存的 CSV / 记录文件；清空后自动回读 0x08 确认结果。", 11, C_MUTED, false);
+        blp = new LinearLayout.LayoutParams(-1, -2);
+        blp.topMargin = dp(6);
+        box.addView(clearTip, blp);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
+        AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setView(scroll)
+                .setNegativeButton("关闭", null)
+                .setOnDismissListener(d -> {
+                    stopRecordRead(true);
+                    recordDialog = null;
+                    recordOutput = null;
+                    recordGroupBtns = null;
+                    recordSaveBtn = null;
+                })
+                .create();
+        recordDialog = dialog;
+        Window w = dialog.getWindow();
+        if (w != null) w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        dialog.show();
+        dialog.getButton(DialogInterface.BUTTON_NEGATIVE).setTextColor(C_MUTED);
+    }
+
+    private void requestRecordMeta() {
+        if (!hasUsbForPd()) {
+            Toast.makeText(this, "USB 已断开", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (recordAssembler != null) {
+            Toast.makeText(this, "正在读取记录数据，请等这一组读完", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (recordMetaWaiting || recordClearWaiting) {
+            Toast.makeText(this, "正在处理表内记录，请稍等", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        recordMetaVerifyClear = false;
+        recordClearTarget = -1;
+        sendRecordMeta();
+    }
+
+    /** 发送 0x08 读取记录组；recordMetaVerifyClear=true 时用于清空后的回读确认。 */
+    private void sendRecordMeta() {
+        clearRecordTimers();
+        recordMetaWaiting = true;
+        recordGroups.clear();
+        recordLastGroup = null;
+        recordLastData = null;
+        if (recordGroupBtns != null) recordGroupBtns.removeAllViews();
+        if (recordSaveBtn != null) {
+            recordSaveBtn.setEnabled(false);
+            recordSaveBtn.setAlpha(0.45f);
+            recordSaveBtn.setText("保存第 1 组为 CSV（读完可用）");
+        }
+        toolWaitCmd = -1;
+        if (recordMetaVerifyClear) {
+            setRecordOutput("已发送 0x08，正在回读确认清空结果…\n如果表内已无记录，固件不会回包，约 1.6 秒后显示结果。");
+        } else {
+            setRecordOutput("已发送 0x08，等待记录组信息…\n如果表内没有记录，固件不会回包，约 1.6 秒后显示结果。");
+        }
+        boolean ok = usbClient.sendCommand(C2OfflineRecord.metaCommand());
+        usbClient.setAuxBusy(7000);
+        if (!ok) {
+            recordMetaWaiting = false;
+            recordMetaVerifyClear = false;
+            recordClearTarget = -1;
+            setRecordOutput("0x08 命令发送失败（USB 可能已断开）。");
+            return;
+        }
+        recordMetaIdle = () -> finishRecordMeta();
+        ui.postDelayed(recordMetaIdle, 1600);
+    }
+
+    private boolean handleOfflineRecordPacket(byte[] p, int n, int cmd, int len) {
+        if (recordClearWaiting && cmd == 0x0A) {
+            setRecordOutput("表端已回应清空命令（0x0A ACK），正在回读 0x08 确认结果…");
+            return true;
+        }
+        if (recordMetaWaiting && cmd == 0x08) {
+            if (len != C2OfflineRecord.META_LEN) return true;
+            C2OfflineRecord.Group g = C2OfflineRecord.parseMeta(p, n);
+            if (g != null) {
+                recordGroups.put(g.index, g);
+                if (recordMetaIdle != null) ui.removeCallbacks(recordMetaIdle);
+                if (recordGroups.size() >= g.groupCount) {
+                    if (recordMetaFinish != null) ui.removeCallbacks(recordMetaFinish);
+                    recordMetaFinish = () -> finishRecordMeta();
+                    ui.postDelayed(recordMetaFinish, 560);
+                } else {
+                    recordMetaIdle = () -> finishRecordMeta();
+                    ui.postDelayed(recordMetaIdle, 1600);
+                }
+            }
+            return true;
+        }
+        if (recordAssembler != null && cmd == 0x09) {
+            C2OfflineRecord.Assembler as = recordAssembler;
+            int got = as.addChunk(p, n);
+            if (got > 0) {
+                if (recordDataIdle != null) {
+                    ui.removeCallbacks(recordDataIdle);
+                    ui.postDelayed(recordDataIdle, 3000);
+                }
+                if (as.isDone()) {
+                    finishRecordData();
+                } else {
+                    long now = android.os.SystemClock.uptimeMillis();
+                    if (now - recordLastUiAt >= 120) {
+                        recordLastUiAt = now;
+                        setRecordOutput(String.format(Locale.US,
+                                "正在读取第 %d 组…\n已收到 %d 块，%d / %d 字节（%d%%）\n读取期间实时流暂停，完成后自动恢复。",
+                                as.group.index + 1, as.chunks, as.received, as.expectedBytes, as.progressPercent()));
+                    }
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private void finishRecordMeta() {
+        if (!recordMetaWaiting) return;
+        recordMetaWaiting = false;
+        clearRecordTimers();
+        boolean verify = recordMetaVerifyClear;
+        int target = recordClearTarget;
+        recordMetaVerifyClear = false;
+        recordClearTarget = -1;
+        if (recordGroups.isEmpty()) {
+            if (verify) {
+                setRecordOutput("清空成功：回读 0x08 未发现任何记录组。\n"
+                        + C2OfflineRecord.clearTargetName(target) + " 已清空，表端仍可继续实时测量。");
+            } else {
+                setRecordOutput("没有读到记录组：表内没有离线记录（固件在 0 组时不会回复 0x08）。\n表端仍可继续实时测量。");
+            }
+            ui.postDelayed(recordRestart, 200);
+            return;
+        }
+        rebuildRecordButtons();
+        List<Integer> keys = new ArrayList<>(recordGroups.keySet());
+        Collections.sort(keys);
+        StringBuilder sb = new StringBuilder();
+        if (verify) {
+            boolean targetGone = target != 2 && !recordGroups.containsKey(target);
+            if (target == 2) {
+                sb.append("清空未确认：发送“清空全部记录”后，回读 0x08 仍读到 ")
+                        .append(keys.size()).append(" 组记录：\n\n");
+            } else if (targetGone) {
+                sb.append("已清空 ").append(C2OfflineRecord.clearTargetName(target))
+                        .append("；回读 0x08 仍读到其他记录组：\n\n");
+            } else {
+                sb.append("清空未确认：回读 0x08 仍读到 ").append(C2OfflineRecord.clearTargetName(target)).append("：\n\n");
+            }
+            for (int k : keys) sb.append(C2OfflineRecord.metaSummary(recordGroups.get(k))).append("\n\n");
+            if (target == 2 || !targetGone) {
+                sb.append("清空命令可能未生效，可以再试一次，或把这段文字发我。");
+            } else {
+                sb.append("点上面的按钮可继续读取剩余记录。");
+            }
+        } else {
+            sb.append("读到 ").append(keys.size()).append(" 组表内记录：\n\n");
+            for (int k : keys) sb.append(C2OfflineRecord.metaSummary(recordGroups.get(k))).append("\n\n");
+            sb.append("点上面的“读取第 X 组”开始上传原始数据；读取不会清除记录。");
+        }
+        setRecordOutput(sb.toString());
+        ui.postDelayed(recordRestart, 560);
+    }
+
+    private void rebuildRecordButtons() {
+        if (recordGroupBtns == null) return;
+        recordGroupBtns.removeAllViews();
+        List<Integer> keys = new ArrayList<>(recordGroups.keySet());
+        Collections.sort(keys);
+        for (int k : keys) {
+            final C2OfflineRecord.Group g = recordGroups.get(k);
+            Button b = button(String.format(Locale.US, "读取第 %d 组（%d 点，间隔 %d ms）",
+                    g.index + 1, g.points, g.intervalMs), Color.parseColor("#173A2E"), C_GREEN);
+            b.setOnClickListener(v -> requestRecordData(g));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+            lp.topMargin = dp(8);
+            recordGroupBtns.addView(b, lp);
+        }
+    }
+
+    private void requestRecordData(final C2OfflineRecord.Group g) {
+        if (!hasUsbForPd()) {
+            Toast.makeText(this, "USB 已断开", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (recordAssembler != null) {
+            Toast.makeText(this, "上一组还在读取，请稍等", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (recordMetaWaiting) {
+            Toast.makeText(this, "正在等记录组信息，请稍等", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        clearRecordTimers();
+        recordCurrentGroup = g;
+        recordLastGroup = null;
+        recordLastData = null;
+        if (recordSaveBtn != null) {
+            recordSaveBtn.setEnabled(false);
+            recordSaveBtn.setAlpha(0.45f);
+            recordSaveBtn.setText("保存第 " + (g.index + 1) + " 组为 CSV（读完可用）");
+        }
+        C2OfflineRecord.Assembler as = new C2OfflineRecord.Assembler(g);
+        recordAssembler = as;
+        recordLastUiAt = 0;
+        toolWaitCmd = -1;
+        setRecordOutput(String.format(Locale.US,
+                "已发送 0x09：读取第 %d 组，%d 点 / %d 字节（约 %d 块）…\n等待第 1 块数据。",
+                g.index + 1, g.points, g.totalBytes(), as.chunks == 0 ? g.chunkCount(56) : as.chunks));
+        boolean ok = usbClient.sendCommand(C2OfflineRecord.dataCommand(g.index, g.points));
+        if (!ok) {
+            recordAssembler = null;
+            recordCurrentGroup = null;
+            setRecordOutput("0x09 命令发送失败（USB 可能已断开）。");
+            return;
+        }
+        long expectedMs = Math.max(20000L, g.chunkCount(54) * 40L + 8000L);
+        usbClient.setAuxBusy(expectedMs);
+        recordDataIdle = () -> failRecordData("第 " + (g.index + 1) + " 组读取超时（3 秒没收到新数据块）。");
+        ui.postDelayed(recordDataIdle, 3000);
+    }
+
+    private void finishRecordData() {
+        C2OfflineRecord.Assembler as = recordAssembler;
+        if (as == null || !as.isDone()) return;
+        recordAssembler = null;
+        recordCurrentGroup = null;
+        clearRecordTimers();
+        recordLastGroup = as.group;
+        recordLastData = as.data;
+        if (recordSaveBtn != null) {
+            recordSaveBtn.setEnabled(true);
+            recordSaveBtn.setAlpha(1f);
+            recordSaveBtn.setText("保存第 " + (as.group.index + 1) + " 组为 CSV");
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append(C2OfflineRecord.dataSummary(as.group, as.data));
+        sb.append("\n分块：").append(as.chunks).append(" 块");
+        if (as.invalidChunks > 0) sb.append("（另有 ").append(as.invalidChunks).append(" 个无效块已忽略）");
+        sb.append("\n点“保存第 ").append(as.group.index + 1).append(" 组为 CSV”导出到 下载/C2Monitor。");
+        setRecordOutput(sb.toString());
+        ui.postDelayed(recordRestart, 220);
+    }
+
+    private void failRecordData(String reason) {
+        C2OfflineRecord.Assembler as = recordAssembler;
+        if (as == null) return;
+        recordAssembler = null;
+        recordCurrentGroup = null;
+        clearRecordTimers();
+        setRecordOutput(reason + "\n已收到 " + as.chunks + " 块 / " + as.received + " / " + as.expectedBytes
+                + " 字节；数据不完整，未启用保存。\n可重新点“读取第 " + (as.group.index + 1) + " 组”再试。");
+        ui.postDelayed(recordRestart, 700);
+    }
+
+    private void saveLastRecordCsv() {
+        if (recordLastGroup == null || recordLastData == null) {
+            Toast.makeText(this, "还没有读完的记录可保存", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String name = "record_g" + (recordLastGroup.index + 1) + "_"
+                + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".csv";
+        try {
+            String csv = C2OfflineRecord.toCsv(recordLastGroup, recordLastData);
+            C2Exporter.Result r = C2Exporter.exportText(this, name, csv, "text/csv");
+            String msg = "CSV 已保存：" + r.displayPath + "（" + r.bytes + " 字节）";
+            if (recordOutput != null) recordOutput.append("\n\n" + msg);
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+        } catch (Exception e) {
+            String msg = "CSV 保存失败：" + e.getMessage();
+            if (recordOutput != null) recordOutput.append("\n\n" + msg);
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    // ---------- 清空表内记录（USB 0x0A，破坏性，需二次确认） ----------
+    private String recordGroupHint(int index) {
+        C2OfflineRecord.Group g = recordGroups.get(index);
+        return g == null ? "" : "（当前 " + g.points + " 点）";
+    }
+
+    private void promptClearRecordTarget() {
+        if (!hasUsbForPd()) {
+            Toast.makeText(this, "USB 已断开", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (recorder.isRecording()) {
+            Toast.makeText(this, "正在记录实时数据，请先停止记录再清空表内记录", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (pdScanning) {
+            Toast.makeText(this, "PD 正在扫描档位，请等扫描结束再清空表内记录", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (recordMetaWaiting || recordAssembler != null || recordClearWaiting) {
+            Toast.makeText(this, "正在处理表内记录，请等当前操作结束", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String[] items = {
+                "清空第 1 组" + recordGroupHint(0),
+                "清空第 2 组" + recordGroupHint(1),
+                "清空全部记录（两组都清）"
+        };
+        AlertDialog pick = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("清空表内记录")
+                .setItems(items, (d, which) -> confirmClearRecord(which))
+                .setNegativeButton("取消", null)
+                .create();
+        pick.show();
+        pick.getButton(DialogInterface.BUTTON_NEGATIVE).setTextColor(C_MUTED);
+    }
+
+    private void confirmClearRecord(final int target) {
+        final String name = C2OfflineRecord.clearTargetName(target);
+        AlertDialog dlg = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("确认清空" + name + "？")
+                .setMessage("这会删除 C2 表内保存的 " + name + "，不可恢复。\n\n"
+                        + "不会删除手机 下载/C2Monitor 里已经导出的 CSV / 记录文件。\n"
+                        + "清空时会短暂暂停实时流，完成后自动恢复。")
+                .setPositiveButton("确定清空", (d, w) -> executeClearRecord(target))
+                .setNegativeButton("取消", null)
+                .create();
+        dlg.show();
+        dlg.getButton(DialogInterface.BUTTON_POSITIVE).setTextColor(C_RED);
+        dlg.getButton(DialogInterface.BUTTON_NEGATIVE).setTextColor(C_MUTED);
+    }
+
+    private void executeClearRecord(final int target) {
+        if (!hasUsbForPd()) {
+            Toast.makeText(this, "USB 已断开", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (recorder.isRecording()) {
+            Toast.makeText(this, "正在记录实时数据，请先停止记录再清空表内记录", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (recordMetaWaiting || recordAssembler != null || recordClearWaiting) {
+            Toast.makeText(this, "正在处理表内记录，请等当前操作结束", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        clearRecordTimers();
+        recordMetaWaiting = false;
+        recordAssembler = null;
+        recordCurrentGroup = null;
+        recordMetaVerifyClear = false;
+        recordClearWaiting = true;
+        recordClearTarget = target;
+        recordGroups.clear();
+        recordLastGroup = null;
+        recordLastData = null;
+        if (recordGroupBtns != null) recordGroupBtns.removeAllViews();
+        if (recordSaveBtn != null) {
+            recordSaveBtn.setEnabled(false);
+            recordSaveBtn.setAlpha(0.45f);
+            recordSaveBtn.setText("保存第 1 组为 CSV（读完可用）");
+        }
+        toolWaitCmd = -1;
+        final String name = C2OfflineRecord.clearTargetName(target);
+        setRecordOutput("正在清空 " + name + "…\n已发送 0x0A，等待表端处理；随后自动回读 0x08 确认结果。");
+        boolean ok = usbClient.sendCommand(C2OfflineRecord.clearCommand(target));
+        if (!ok) {
+            recordClearWaiting = false;
+            recordClearTarget = -1;
+            setRecordOutput("0x0A 清空命令发送失败（USB 可能已断开）。");
+            return;
+        }
+        usbClient.setAuxBusy(10000);
+        recordClearVerify = () -> {
+            if (!recordClearWaiting) return;
+            recordClearWaiting = false;
+            if (!hasUsbForPd()) {
+                setRecordOutput("USB 已断开，无法回读确认清空结果。");
+                return;
+            }
+            recordMetaVerifyClear = true;
+            sendRecordMeta();
+        };
+        ui.postDelayed(recordClearVerify, 700);
+    }
+
     // ================= PD 固定档触发（诱骗） =================
     private void onAuxPacket(byte[] p, int n) {
         if (p == null || n < 5 || (p[0] & 0xFF) != 0xEE) return;
         int cmd = p[1] & 0xFF, len = p[2] & 0xFF;
+        if (handleOfflineRecordPacket(p, n, cmd, len)) return;
+        if (handleSampleRateReport(p, n)) return;
+        if (handleSampleRateAck(p, n)) return;
+        // Ping 请求命令号是 0x20，但固件回复头用的是 0x10，这里按请求做一次映射。
+        int toolReplyCmd = toolWaitCmd == 0x20 ? 0x10 : toolWaitCmd;
+        if (toolWaitCmd >= 0 && cmd == toolReplyCmd && toolLines.size() < 12) {
+            toolLines.add(toolHex(p, n));
+            if (toolOutput != null) toolOutput.setText(toolResultText());
+        }
         if (pdScanning && cmd == 0x0D && len == 0x3B && n >= 62) {
             byte[] ch = new byte[59];
             System.arraycopy(p, 3, ch, 0, 59);
@@ -1416,7 +2344,12 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
             return;
         }
         if ("pd".equals(key)) {
-            promptPdDetail();
+            String privKey = faceView != null ? faceView.privateProtocolKey() : null;
+            if (privKey != null) {
+                showPrivateWithPdDetail(privKey, faceView.privateProtocolLabel());
+            } else {
+                promptPdDetail();
+            }
             return;
         }
         boolean on = faceView != null && faceView.isProtocolOn(key);
@@ -1425,6 +2358,29 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
             return;
         }
         showOtherProtocolDetail(key, label);
+    }
+
+    /** 私有协议（MIPD/Lenovo）显示在 PD 大块时，查看详情仍保留并展示公版 PD 的档位数据，避免被顶掉。 */
+    private void showPrivateWithPdDetail(String privKey, String privLabel) {
+        StringBuilder sb = new StringBuilder();
+        String dt = protocolDetailTexts.get(privKey);
+        sb.append("私有协议：").append(privLabel);
+        if (dt != null && !dt.isEmpty() && !dt.equalsIgnoreCase(privLabel)) sb.append("\n检测结果：").append(dt);
+        sb.append("\n\n公版 PD 档位（之前读到的数据仍保留）：\n\n");
+        String pdt = protocolDetailTexts.get("pd");
+        if (pdt != null && !pdt.isEmpty()) sb.append("检测结果：").append(pdt.trim()).append("\n");
+        if (pdAllPdos != null && !pdAllPdos.isEmpty()) sb.append(buildPdDetailBody());
+        else if (pdt == null || pdt.isEmpty()) sb.append("还没有公版 PD 档位列表；可运行“查看 PD 详细档位”单独读取。\n");
+        TextView msg = tv(sb.toString().trim(), 14, C_TEXT, false);
+        msg.setLineSpacing(dp(4), 1f);
+        msg.setPadding(dp(20), dp(8), dp(20), dp(8));
+        ScrollView sv = new ScrollView(this);
+        sv.addView(msg);
+        new AlertDialog.Builder(this)
+                .setTitle(privLabel + " / 公版 PD 详情")
+                .setView(sv)
+                .setPositiveButton("关闭", null)
+                .show();
     }
 
     private void showOtherProtocolDetail(String key, String label) {
@@ -1465,11 +2421,9 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
                 .show();
     }
 
-    private void showPdDetailDialog() {
-        if (pdAllPdos == null || pdAllPdos.isEmpty()) {
-            Toast.makeText(this, "还没有档位数据，请先读取", Toast.LENGTH_SHORT).show();
-            return;
-        }
+    /** 把已读到的公版 PD PDO 列表格式化成详情文本（Fixed/PPS/AVS）。 */
+    private String buildPdDetailBody() {
+        if (pdAllPdos == null || pdAllPdos.isEmpty()) return "";
         List<C2Pd.Pdo> fixed = C2Pd.fixedPdos(pdAllPdos);
         List<C2Pd.Pdo> pps = new ArrayList<>();
         List<C2Pd.Pdo> other = new ArrayList<>();
@@ -1499,7 +2453,18 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
             else if (p.kind == 4) sb.append(String.format(Locale.US, "AVS:%.1fV-%.1fV\n", p.vMin, p.vMax));
             else if (p.kind == 5) sb.append(String.format(Locale.US, "SPR-AVS:%.1fV-%.1fV %.2fA\n", p.vMin, p.vMax, p.iMax));
         }
-        TextView msg = tv(sb.toString().trim(), 15, C_TEXT, false);
+        return sb.toString();
+    }
+
+    private void showPdDetailDialog() { showPdDetailDialog(false); }
+
+    private void showPdDetailDialog(boolean thenProtocolDetect) {
+        if (pdAllPdos == null || pdAllPdos.isEmpty()) {
+            Toast.makeText(this, "还没有档位数据，请先读取", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String body = buildPdDetailBody();
+        TextView msg = tv(body.trim(), 15, C_TEXT, false);
         msg.setLineSpacing(dp(4), 1f);
         msg.setPadding(dp(22), dp(8), dp(22), dp(8));
         ScrollView sv = new ScrollView(this);
@@ -1563,6 +2528,8 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
 
     private void finishPdScan() {
         if (!pdScanning) return;
+        final boolean chainDetect = pdThenProtocolDetect;
+        pdThenProtocolDetect = false;
         pdScanning = false;
         usbClient.sendCommand(C2Pd.sniffCmd(false));
         usbClient.setAuxBusy(1200);
@@ -1570,6 +2537,23 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
         updatePdBtn();
 
         List<C2Pd.Pdo> all = C2Pd.decodeCaps(pdChunks);
+        if (chainDetect) {
+            // 协议检测流程里的 PD 读档：不弹额外交互窗，读到就缓存，读完接着检测全部协议。
+            pdShowDetailAfterScan = false;
+            if (all != null && !all.isEmpty()) {
+                pdAllPdos = all;
+            }
+            if (detectMsg != null) {
+                if (all != null && !all.isEmpty()) {
+                    detectLines.append(String.format(Locale.US, "PD 档位读取完成：%d 组档位\n", all.size()));
+                } else {
+                    detectLines.append("未读到 PD 档位，继续检测全部协议…\n");
+                }
+                detectMsg.setText(detectLines.toString());
+            }
+            beginProtocolDetect();
+            return;
+        }
         if (all == null || all.isEmpty()) {
             new AlertDialog.Builder(this)
                     .setTitle("没读到 PD 档位")
@@ -1781,9 +2765,25 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
 
     private String protocolFaceText() {
         if ("hybrid".equals(activeSource)) {
-            return (hybridProtocol == null || hybridProtocol.trim().isEmpty()) ? "---NA---" : hybridProtocol.trim();
+            String p = (hybridProtocol == null || hybridProtocol.trim().isEmpty()) ? "---NA---" : hybridProtocol.trim();
+            return applyPrivateProtocolPriority(p);
         }
         return "---NA---";
+    }
+
+    /** 私有协议（MIPD / Lenovo）显示优先级高于公版 PD。 */
+    private String applyPrivateProtocolPriority(String proto) {
+        if (faceView == null) return proto;
+        String privKey = faceView.privateProtocolKey();
+        if (privKey == null) return proto;
+        String u = proto == null ? "" : proto.toUpperCase(Locale.US);
+        if (u.isEmpty() || u.startsWith("---") || u.contains("PD") || u.contains("MIPD") || u.contains("LENOVO")) {
+            String detail = protocolDetailTexts.get(privKey);
+            if (detail != null && !detail.isEmpty()) return detail;
+            String label = faceView.privateProtocolLabel();
+            return label != null ? label : proto;
+        }
+        return proto;
     }
 
     private String maxPowerFaceText() {
@@ -1793,7 +2793,7 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
     private void safeOfficial(float v, float i, float p, float dp, float dm, float c1, float c2, float t, long sec, int dir) {
         try {
             if (officialView == null) return;
-            String proto = "hybrid".equals(activeSource) ? protocolFaceText() : (lastProtocolText == null ? "---NA---" : lastProtocolText);
+            String proto = "hybrid".equals(activeSource) ? protocolFaceText() : applyPrivateProtocolPriority(lastProtocolText == null ? "---NA---" : lastProtocolText);
             String mp = "hybrid".equals(activeSource) ? hybridGearText : lastGearText;
             if (mp == null) mp = "";
             boolean bleActive = ("ble".equals(activeSource) || "hybrid".equals(activeSource)) && deviceConnected;
@@ -1809,6 +2809,46 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
     private String lastProtocolText = "";
     private String lastGearText = "";
     private String hybridGearText = "";
+
+    // 表端只读工具（实验）：USB 0x01 设备信息、0x20 ping，只抓原始回复，不改表端配置
+    private volatile int toolWaitCmd = -1;
+    private final List<String> toolLines = new ArrayList<>();
+    private TextView toolOutput;
+    private Button rawCaptureBtn;
+    private Runnable rawCaptureTimeout;
+    private boolean usbRawCaptureActive = false;
+
+    // 表端采样率切换（USB 0x03 设置；0x0B 重载并回 ACK）
+    private TextView sampleRateOutput;
+    private int sampleRatePendingIndex = -1;
+    private boolean sampleRateAckWaiting = false;
+    private Runnable sampleRateAckSend;
+    private Runnable sampleRateAckTimeout;
+
+    // 表内离线记录（USB 0x08 读组信息 + 0x09 分块读数据，全只读）
+    private AlertDialog recordDialog;
+    private TextView recordOutput;
+    private LinearLayout recordGroupBtns;
+    private Button recordSaveBtn;
+    private final Map<Integer, C2OfflineRecord.Group> recordGroups = new LinkedHashMap<>();
+    private boolean recordMetaWaiting = false;
+    private boolean recordMetaVerifyClear = false;
+    private Runnable recordMetaIdle;
+    private Runnable recordMetaFinish;
+    private Runnable recordDataIdle;
+    private Runnable recordClearVerify;
+    private boolean recordClearWaiting = false;
+    private int recordClearTarget = -1;
+    private C2OfflineRecord.Assembler recordAssembler;
+    private C2OfflineRecord.Group recordCurrentGroup;
+    private C2OfflineRecord.Group recordLastGroup;
+    private byte[] recordLastData;
+    private long recordLastUiAt = 0;
+    private final Runnable recordRestart = () -> {
+        if (!recordMetaWaiting && !recordClearWaiting && recordAssembler == null && recordDialog != null && hasUsbForPd()) {
+            usbClient.restartMeasurement();
+        }
+    };
 
     private void safeFaceMain(float v, float i, float p, float dp, float dm, float c1, float c2, float t, String proto, int dir) {
         try { if (faceView != null) faceView.updateMain(v, i, p, dp, dm, c1, c2, t, proto, dir); } catch (Throwable ignored) {}
@@ -2332,6 +3372,15 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
     }
 
     @Override
+    public void onBleModel(int modelCode) {
+        String name = modelCode == 0x41 ? "C2 Pro" : modelCode == 0x42 ? "C2 Std"
+                : modelCode == 0x43 ? "C2 Lite" : "未知型号";
+        if (tvModel != null) {
+            tvModel.setText("表端型号：" + name + String.format(Locale.US, "（型号码 0x%02X）", modelCode));
+        }
+    }
+
+    @Override
     public void onProtocolNote(String note) {
         if ("usb".equals(activeSource)) return;
         String ts = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date());
@@ -2344,6 +3393,7 @@ public final class MainActivity extends Activity implements C2BleClient.Listener
 
     @Override
     public void onDisconnected() {
+        if (usbRawCaptureActive) finishUsbRawCapture();
         if ("usb".equals(activeSource)) return;
         if ("hybrid".equals(activeSource)) {
             hybridBleReady = false;

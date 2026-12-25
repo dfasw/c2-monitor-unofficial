@@ -31,7 +31,6 @@ final class C2OfficialView extends View {
     private final Path powPath = new Path();
     private final RectF powHit = new RectF();
     private OnPowerChartClickListener powerChartListener;
-
     interface OnPowerChartClickListener { void onPowerChartClick(); }
 
     void setOnPowerChartClickListener(OnPowerChartClickListener l) { this.powerChartListener = l; }

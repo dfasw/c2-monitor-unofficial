@@ -31,6 +31,8 @@ final class C2FaceView extends View {
     private String protocol = "";
     private String maxPower = "";
     private String pdDetail = "";
+    private String mipdDetail = "";
+    private String lenovoDetail = "";
     private int direction = 0;
     private String liveKey = "";
     private final Set<String> detected = new HashSet<>();
@@ -72,7 +74,7 @@ final class C2FaceView extends View {
         if ("qc5".equals(k)) return "QC5";
         if ("apple".equals(k)) return "APPLE";
         if ("bc12".equals(k)) return "BC1.2";
-        if ("pe1".equals(k)) return "PE1.0";
+        if ("pe1".equals(k)) return "PE1.1";
         if ("pe2".equals(k)) return "PE2.0";
         if ("fcp".equals(k)) return "FCP";
         if ("vfcp".equals(k)) return "VFCP";
@@ -81,6 +83,8 @@ final class C2FaceView extends View {
         if ("vooc".equals(k)) return "VOOC";
         if ("svooc".equals(k)) return "SVOOC";
         if ("ufcs".equals(k)) return "UFCS";
+        if ("mipd".equals(k)) return "MIPD";
+        if ("lenovo".equals(k)) return "Lenovo";
         return k;
     }
 
@@ -146,6 +150,8 @@ final class C2FaceView extends View {
     void resetDetected() {
         detected.clear();
         pdDetail = "";
+        mipdDetail = "";
+        lenovoDetail = "";
         invertInvalidate();
     }
 
@@ -153,11 +159,16 @@ final class C2FaceView extends View {
     void noteProtocol(String text, boolean present) {
         String k = keyOf(text);
         if (k == null) return;
+        String trimmed = text == null ? "" : text.trim();
         if (present) {
             detected.add(k);
-            if ("pd".equals(k)) pdDetail = text == null ? "" : text.trim();
+            if ("pd".equals(k)) pdDetail = trimmed;
+            else if ("mipd".equals(k)) mipdDetail = trimmed;
+            else if ("lenovo".equals(k)) lenovoDetail = trimmed;
         } else {
             detected.remove(k);
+            if ("mipd".equals(k)) mipdDetail = "";
+            else if ("lenovo".equals(k)) lenovoDetail = "";
         }
         invertInvalidate();
     }
@@ -181,13 +192,40 @@ final class C2FaceView extends View {
         if (u.contains("QC4")) return "qc4";
         if (u.contains("QC3")) return "qc3";
         if (u.contains("QC2")) return "qc2";
+        if (u.contains("MIPD")) return "mipd";
+        if (u.contains("LENOVO")) return "lenovo";
         if (u.contains("PD")) return "pd";
         return null;
     }
 
     private void invertInvalidate() { invalidate(); }
 
-    private boolean on(String key) { return detected.contains(key) || key.equals(liveKey); }
+    /** MIPD / Lenovo 是私有协议，显示优先级高于公版 PD；检测到它们时不再显示公版 PD。 */
+    private String privateVariant() {
+        if (detected.contains("mipd") || "mipd".equals(liveKey)) return "mipd";
+        if (detected.contains("lenovo") || "lenovo".equals(liveKey)) return "lenovo";
+        return null;
+    }
+
+    String privateProtocolKey() { return privateVariant(); }
+
+    String privateProtocolLabel() {
+        String v = privateVariant();
+        return v == null ? null : labelOf(v);
+    }
+
+    private String privateDetailFor(String v) {
+        String d = "mipd".equals(v) ? mipdDetail : lenovoDetail;
+        if (d == null || d.isEmpty()) d = "mipd".equals(v) ? "MIPD" : "Lenovo";
+        return d;
+    }
+
+    private boolean on(String key) {
+        if ("pd".equals(key)) {
+            return privateVariant() == null && (detected.contains("pd") || "pd".equals(liveKey));
+        }
+        return detected.contains(key) || key.equals(liveKey);
+    }
 
     private int dim(int color) {
         int rr = Color.red(color), gg = Color.green(color), bb = Color.blue(color);
@@ -318,18 +356,25 @@ final class C2FaceView extends View {
         float rowH = (H - pad * 2 - topH - gap * rows) / rows;
         float y = pad;
 
-        // 顶部 PD 大块 + 右侧小方块：只有检测/live 明确是 PD 时才显示 PD 详情，绝不把 BC1.2 放进 PD 栏
-        boolean pdOn = on("pd");
+        // 顶部协议大块：MIPD / Lenovo 私有协议优先于公版 PD，检测到私有协议时直接显示私有名称，不显示 PD3.0。
+        String priv = privateVariant();
+        boolean pdOn = priv != null || detected.contains("pd") || "pd".equals(liveKey);
         float badgeW = W * 0.135f;
         r.set(x0, y, x1 - badgeW - gap, y + topH);
         p.setColor(pdOn ? Color.parseColor("#2FD52D") : dim(Color.parseColor("#2FD52D")));
         c.drawRoundRect(r, 4, 4, p);
         String pd;
-        if ("pd".equals(liveKey) && protocol != null && !protocol.isEmpty()) pd = protocol;
-        else if (!pdDetail.isEmpty()) pd = pdDetail;
-        else pd = "PD3.0";
+        if (priv != null) {
+            pd = privateDetailFor(priv);
+        } else if ("pd".equals(liveKey) && protocol != null && !protocol.isEmpty()) {
+            pd = protocol;
+        } else if (!pdDetail.isEmpty()) {
+            pd = pdDetail;
+        } else {
+            pd = "PD3.0";
+        }
         String upper = pd.toUpperCase(Locale.US);
-        if (!upper.contains("PD")) upper = "PD3.0  " + pd;
+        if (priv == null && !upper.contains("PD")) upper = "PD3.0  " + pd;
         txt(c, upper, x0 + 4, y + topH * 0.74f, topH * 0.60f, pdOn ? Color.WHITE : Color.parseColor("#6C7E96"), Paint.Align.LEFT, true, (x1 - x0 - badgeW - gap) - 8);
 
         r.set(x1 - badgeW, y, x1, y + topH);
