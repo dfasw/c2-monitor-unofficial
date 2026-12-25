@@ -22,7 +22,7 @@ jobs:
       - name: Sync latest source bundle
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 -o /tmp/repo_sync.zip 'https://aka.doubaocdn.com/s/FEnz2f6Uzq'
+          curl -fsSL --retry 3 -o /tmp/repo_sync.zip 'https://aka.doubaocdn.com/s/S813BFCs7w'
           unzip -oq /tmp/repo_sync.zip -d .
           rm -f .github/workflows/bootstrap-sync.yml
           git config user.name 'github-actions[bot]'
