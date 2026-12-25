@@ -5,6 +5,9 @@
 > **非官方声明**
 > 本项目为个人学习与协议研究用途，**非正点原子官方发布**，与正点原子无任何关联。仓库不含官方固件、官方源码或官方图片素材；“C2 / ALIENTEK”等名称仅用于说明兼容设备。协议信息来自本人抓包、真机实测与公开资料整理，可能与不同固件版本存在差异。使用本软件（尤其 PD 触发功能）产生的一切后果由使用者自行承担。
 
+> **AI 生成说明**
+> 本项目由 AI 生成，本人只提供 AI 的引导和协议拆分。
+
 ## 功能
 
 - **三种连接方式**
@@ -101,13 +104,10 @@ tools/parse_c2log.py     桌面端 C2LOG 解析/转 CSV 脚本
 
 ## 参考与借鉴
 
-本项目的实现思路借鉴了开源社区中一些通用项目的公开做法：
-
-- 开源 BLE 调试/扫描工具：服务浏览、通知订阅、MTU 协商和断线重连思路；
-- 开源 USB 调试助手与串口监视器：USB 设备枚举、批量端点收发、实时数据流显示和日志保存思路；
-- Android 自定义 View 与实时波形开源示例：滚动曲线、数据点抽稀和刷新节流思路。
-
-C2 设备相关的数据解析、业务逻辑和界面实现为本项目独立编写，未复制上述项目的业务代码；公开项目仅作为通用实现思路参考。
+- **Techtest TTS（Techtest Test Software）**：Techtest.org 开发的 USB 测试仪网页工具，其公开的 JavaScript 实现包含正点原子 C2 的 USB 通信、PD 档位读取和协议检测流程。本项目在 USB 控制流程和协议检测思路上有借鉴。
+  - 工具页面：https://techtest.org/tools/TTS.html
+  - 说明文章：https://techtest.org/tts-meine-eigene-software-fuer-usb-tester-elektronische-lasten-und-netzteile-kostenlos-laeuft-im-browser/
+  - 说明：TTS 目前没有官方 GitHub 仓库，其作者将该工具作为免费网页软件发布；本项目只参考公开的协议流程，未复制其程序代码。
 
 ## 构建
 
