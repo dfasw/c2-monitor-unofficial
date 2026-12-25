@@ -15,6 +15,7 @@
   - USB：通过批量端点接收实时测量流，50 包/秒（每包 1 个样本，50 SPS），读数快而稳。
   - **USB + 蓝牙混合**：USB 负责电压/电流/功率/容量/能量，BLE 负责协议、档位、温度、方向，两边合成为一套数据。
 - **实时显示**：主界面显示 VBUS / 电流 / 功率 / Ah / Wh / TIME / 协议信息，内嵌最近 20 秒功率小曲线，点击弹出详细波形（电压、电流、功率三路）。
+- **界面适配**：适配全面屏与刘海屏安全区，内容不会与状态栏、导航栏重叠；小屏幕设备按比例缩放界面，按钮、卡片、波形和文字保持可读。
 - **协议页**：PD / QC / BC / PE / UFCS 等协议块显示与高亮；查看 PD 详细档位（Fixed / PPS）。
 - **PD 固定档触发（诱骗）**：读取充电头 PD 能力，选择固定档触发并自动用实测电压验档；失败尝试恢复 5V。仅支持 PD 固定档，不支持 PPS/AVS 连续调压。
 - **USB 协议检测**：调用 C2 的协议检测流程逐项测试并列出结果（约 1 分钟）。
@@ -105,7 +106,7 @@ tools/parse_c2log.py     桌面端 C2LOG 解析/转 CSV 脚本
 ## 参考与借鉴
 
 - **Techtest TTS（Techtest Test Software）**：Techtest.org 开发的 USB 测试仪网页工具，其公开的 JavaScript 实现包含正点原子 C2 的 USB 通信、PD 档位读取和协议检测流程。本项目在 USB 控制流程和协议检测思路上有借鉴。
-  - 项目页面：https://techtest.org/tools/TTS.html
+  - 工具页面：https://techtest.org/tools/TTS.html
   - 说明文章：https://techtest.org/tts-meine-eigene-software-fuer-usb-tester-elektronische-lasten-und-netzteile-kostenlos-laeuft-im-browser/
   - 说明：TTS 目前没有官方 GitHub 仓库，其作者将该工具作为免费网页软件发布；本项目只参考公开的协议流程，未复制其程序代码。
 
@@ -123,7 +124,7 @@ mkdir -p build/classes build/dex
 $BT/aapt2 compile --dir res -o build/res.zip
 $BT/aapt2 link -o build/base.apk -I "$AJ" --manifest AndroidManifest.xml \
   --java build/gen --min-sdk-version 23 --target-sdk-version 35 \
-  --version-code 47 --version-name 1.46 build/res.zip
+  --version-code 48 --version-name 1.47 build/res.zip
 
 "$JAVA_HOME/bin/javac" -source 8 -target 8 -classpath "$AJ:build/gen" \
   -d build/classes $(find src build/gen -name '*.java')
@@ -145,8 +146,8 @@ $BT/apksigner sign --ks release.keystore --out C2Monitor.apk build/aligned.apk
 
 - 推送到 `main`、提交 Pull Request 或手动触发时，自动使用 JDK 17 和 Android SDK 35 编译并签名 APK。
 - 签名使用项目原有的固定 keystore（保存在仓库 Secrets 的 `C2_KEYSTORE_BASE64`、`C2_KEYSTORE_PASSWORD` 中，不随仓库公开），构建出的 APK 与之前版本签名一致，可直接覆盖安装。
-- 构建产物同时上传到 Actions 的 **Artifacts**，文件名为 `C2Monitor-v1.46-<运行编号>.apk`。
-- 每次 `main` 分支构建或手动触发的成功构建会自动发布预发布版本，标签为 `v1.46-build.<运行编号>`，APK 直接附在 Release 中。
+- 构建产物同时上传到 Actions 的 **Artifacts**，文件名为 `C2Monitor-v1.47-<运行编号>.apk`。
+- 每次 `main` 分支构建或手动触发的成功构建会自动发布预发布版本，标签为 `v1.47-build.<运行编号>`，APK 直接附在 Release 中。
 - 推送 `v*` 标签时会发布对应的正式版本并附带 APK。
 
 ## 使用提示
