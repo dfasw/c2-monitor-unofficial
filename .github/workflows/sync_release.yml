@@ -1,0 +1,60 @@
+name: Sync source and publish release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/sync_release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  sync:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download source bundle
+        run: |
+          set -euo pipefail
+          curl -L --fail --retry 3 -o /tmp/public_sync.zip 'https://aka.doubaocdn.com/s/hgclnH43h8'
+          unzip -l /tmp/public_sync.zip | head -20
+
+      - name: Sync files into repository
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/bundle && mkdir -p /tmp/bundle
+          unzip -q /tmp/public_sync.zip -d /tmp/bundle
+          rsync -a --delete --exclude='.git' --exclude='.github/workflows/sync_release.yml' /tmp/bundle/ ./
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          if git diff --cached --quiet; then
+            echo 'No source changes'
+          else
+            git commit -m 'Sync C2Monitor v1.65 source'
+            git push origin HEAD:main
+          fi
+
+      - name: Tag version and dispatch build
+        run: |
+          set -euo pipefail
+          VER=$(awk '/VERSION_NAME:/{print $2; exit}' .github/workflows/build.yml)
+          TAG="v${VER}"
+          echo "Version=$VER Tag=$TAG"
+          git fetch --tags origin
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            git tag "$TAG" HEAD
+            git push origin "$TAG"
+          fi
+          sleep 3
+          gh workflow run build.yml --ref "$TAG" -R "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
